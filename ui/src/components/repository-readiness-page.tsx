@@ -3,12 +3,14 @@ import {
   Check,
   ChevronRight,
   CircleAlert,
+  Database,
   Github,
   KeyRound,
   Loader2,
   Search,
 } from "lucide-react"
 import {
+  type ReactNode,
   useEffect,
   useMemo,
   useState,
@@ -36,6 +38,28 @@ import {
   sandboxServiceReadiness,
   selectRepositoryInstallation,
 } from "@/repository-readiness"
+
+function ReadinessHeader({ icon, title, description, children }: {
+  icon: ReactNode
+  title: string
+  description: string
+  children: ReactNode
+}) {
+  return (
+    <CardHeader className="gap-2 px-5">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex items-center gap-2">
+          <span className="flex size-8 shrink-0 items-center justify-center rounded-md border bg-muted/35">
+            {icon}
+          </span>
+          <CardTitle className="text-base">{title}</CardTitle>
+        </div>
+        {children}
+      </div>
+      <CardDescription>{description}</CardDescription>
+    </CardHeader>
+  )
+}
 
 export function RepositoryReadinessPage({
   githubApp,
@@ -75,6 +99,9 @@ export function RepositoryReadinessPage({
   const repositoryError = selected ? repositoryErrors[selected.id] : undefined
   const [filter, setFilter] = useState("")
   const readiness = sandboxServiceReadiness(preferencesLoading ? null : preferences)
+  const cacheSource = readiness.loading ? undefined : preferences?.cache?.resolved_source
+  const cacheWarning = cacheSource === "region_mismatch" || cacheSource === "unavailable"
+  const customCache = cacheSource === "custom" || cacheSource === "account" || cacheSource === "installation"
   const rows = useMemo(
     () => repositoryRows(authorized ?? [], selected?.repositories ?? []),
     [authorized, selected?.repositories],
@@ -240,42 +267,33 @@ export function RepositoryReadinessPage({
                 <h3 className="text-sm font-semibold uppercase tracking-[0.12em] text-muted-foreground">
                   {t("repositories.runnerReadiness")}
                 </h3>
-                <div className="mt-3 grid gap-3 xl:grid-cols-2">
+                <div className="mt-3 grid gap-3 xl:grid-cols-3">
                   <Card className="gap-4 rounded-lg py-5">
-                    <CardHeader className="gap-3 px-5">
-                      <div className="flex items-start justify-between gap-3">
-                        <div className="flex min-w-0 gap-3">
-                          <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-md border bg-muted/35">
-                            <BookOpen className="h-4 w-4" />
-                          </div>
-                          <div className="min-w-0">
-                            <CardTitle className="text-base">{t("repositories.repositoryAccess")}</CardTitle>
-                            <CardDescription className="mt-1">
-                              {t("repositories.repositoryAccessDescription")}
-                            </CardDescription>
-                          </div>
-                        </div>
-                        {repositoryError ? (
-                          <Badge variant="destructive">
-                            <CircleAlert />
-                            {t("repositories.accessUnavailable")}
-                          </Badge>
-                        ) : loadingRepositoriesFor === selected.id || authorized === undefined ? (
-                          <Badge variant="outline">{t("repositories.checkingAccess")}</Badge>
-                        ) : authorized.length ? (
-                          <Badge variant="success">
-                            <Check />
-                            {t("repositories.connected")}
-                          </Badge>
-                        ) : (
-                          <Badge variant="warning">
-                            <CircleAlert />
-                            {t("repositories.chooseRepositories")}
-                          </Badge>
-                        )}
-                      </div>
-                    </CardHeader>
-                    <CardContent className="flex flex-wrap items-center justify-between gap-3 px-5">
+                    <ReadinessHeader
+                      icon={<BookOpen className="size-4" />}
+                      title={t("repositories.repositoryAccess")}
+                      description={t("repositories.repositoryAccessDescription")}
+                    >
+                      {repositoryError ? (
+                        <Badge variant="destructive">
+                          <CircleAlert />
+                          {t("repositories.accessUnavailable")}
+                        </Badge>
+                      ) : loadingRepositoriesFor === selected.id || authorized === undefined ? (
+                        <Badge variant="outline">{t("repositories.checkingAccess")}</Badge>
+                      ) : authorized.length ? (
+                        <Badge variant="success">
+                          <Check />
+                          {t("repositories.connected")}
+                        </Badge>
+                      ) : (
+                        <Badge variant="warning">
+                          <CircleAlert />
+                          {t("repositories.chooseRepositories")}
+                        </Badge>
+                      )}
+                    </ReadinessHeader>
+                    <CardContent className="mt-auto flex flex-wrap items-center justify-between gap-3 px-5">
                       <div className="text-sm text-muted-foreground">
                         {repositoryError
                           ? t("repositories.authorizationUnavailable")
@@ -305,48 +323,35 @@ export function RepositoryReadinessPage({
                     )}
                     data-onboarding="sandbox-service"
                   >
-                    <CardHeader className="gap-3 px-5">
-                      <div className="flex items-start justify-between gap-3">
-                        <div className="flex min-w-0 gap-3">
-                          <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-md border bg-muted/35">
-                            <KeyRound className="h-4 w-4" />
-                          </div>
-                          <div className="min-w-0">
-                            <CardTitle className="text-base">{t("repositories.sandboxService")}</CardTitle>
-                            <CardDescription className="mt-1">
-                              {readiness.loading
-                                ? t("repositories.checkingService")
-                                : readiness.ready
-                                  ? sandboxProvider
-                                  : missingSandboxDescription}
-                            </CardDescription>
-                          </div>
-                        </div>
-                        <Badge
-                          variant={
-                            readiness.loading
-                              ? "outline"
-                              : readiness.ready
-                                ? "success"
-                                : "warning"
-                          }
-                        >
-                          {readiness.ready
-                            ? <Check />
-                            : readiness.loading
-                              ? <Loader2 className="animate-spin" />
-                              : <CircleAlert />}
-                          {readiness.loading
-                            ? t("repositories.checking")
+                    <ReadinessHeader
+                      icon={<KeyRound className="size-4" />}
+                      title={t("repositories.sandboxService")}
+                      description={readiness.loading ? t("repositories.checkingService") : readiness.ready ? sandboxProvider : missingSandboxDescription}
+                    >
+                      <Badge
+                        variant={
+                          readiness.loading
+                            ? "outline"
                             : readiness.ready
-                              ? t("repositories.ready")
-                              : sandboxManageable
-                                ? t("repositories.setupRequired")
-                                : t("repositories.unavailable")}
-                        </Badge>
-                      </div>
-                    </CardHeader>
-                    <CardContent className="flex flex-wrap items-center justify-between gap-3 px-5">
+                              ? "success"
+                              : "warning"
+                        }
+                      >
+                        {readiness.ready
+                          ? <Check />
+                          : readiness.loading
+                            ? <Loader2 className="animate-spin" />
+                            : <CircleAlert />}
+                        {readiness.loading
+                          ? t("repositories.checking")
+                          : readiness.ready
+                            ? t("repositories.ready")
+                            : sandboxManageable
+                              ? t("repositories.setupRequired")
+                              : t("repositories.unavailable")}
+                      </Badge>
+                    </ReadinessHeader>
+                    <CardContent className="mt-auto flex flex-wrap items-center justify-between gap-3 px-5">
                       <div className="text-sm text-muted-foreground">
                         {readiness.ready
                           ? t("repositories.readyDescription")
@@ -369,6 +374,43 @@ export function RepositoryReadinessPage({
                           </a>
                         </Button>
                       ) : null}
+                    </CardContent>
+                  </Card>
+
+                  <Card className="gap-4 rounded-lg py-5">
+                    <ReadinessHeader
+                      icon={<Database className="size-4" />}
+                      title={t("user.cacheS3")}
+                      description={t("repositories.cacheOptional")}
+                    >
+                      <Badge
+                        variant={customCache ? "success" : cacheWarning ? "warning" : "outline"}
+                        className={cacheSource === "admin_default" ? "border-primary/20 bg-primary/10 text-primary" : undefined}
+                      >
+                        {cacheWarning && <CircleAlert />}
+                        {readiness.loading ? t("repositories.checking")
+                          : customCache ? t("repositories.cacheCustom")
+                          : cacheSource === "admin_default" ? t("repositories.cachePlatform")
+                          : cacheSource === "region_mismatch" ? t("user.cacheS3Mismatch")
+                          : cacheSource === "none" ? t("user.cacheS3None")
+                          : t("repositories.cacheUnavailable")}
+                      </Badge>
+                    </ReadinessHeader>
+                    <CardContent className="mt-auto flex flex-wrap items-center justify-between gap-3 px-5">
+                      <div className="text-sm text-muted-foreground">
+                        {cacheSource === "region_mismatch" ? t("repositories.cacheRegionHint")
+                          : cacheSource === "installation" ? t("user.cacheS3Installation")
+                          : cacheSource === "account" ? t("user.cacheS3Account")
+                          : t("repositories.cacheHint")}
+                      </div>
+                      {!readiness.loading && preferences?.sandbox.manageable === true && (
+                        <Button variant="outline" size="sm" asChild>
+                          <a href={sandboxSettingsURL}>
+                            <Database />
+                            {t("repositories.cacheSettings")}
+                          </a>
+                        </Button>
+                      )}
                     </CardContent>
                   </Card>
                 </div>

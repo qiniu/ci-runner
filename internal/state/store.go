@@ -682,6 +682,7 @@ type GitHubInstallationStore interface {
 }
 
 type AccountSecretStore interface {
+	CompareAndSwapCacheDefault(previous, next string) error
 	GetAccountSecret(scopeType string, scopeID int64, keyType string) (AccountSecret, error)
 	UpsertAccountSecret(secret AccountSecret) (AccountSecret, error)
 	DeleteAccountSecret(scopeType string, scopeID int64, keyType string) error

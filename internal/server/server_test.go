@@ -2984,6 +2984,24 @@ func TestOrganizationPreferencesRedactConfigurationForNonOwner(t *testing.T) {
 			t.Fatalf("response exposed %q: %s", privateValue, rec.Body.String())
 		}
 	}
+	// The repository view may disclose only the effective sources and manageability.
+	checkReadiness := func(want string) {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodGet, fmt.Sprintf("/user/preferences?installation_id=%d&view=readiness", installation.ID), nil)
+		req.AddCookie(testSessionCookie("hubot-id", "hubot", "user"))
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, req)
+		expected := fmt.Sprintf(`{"cache":{"resolved_source":"%s"},"sandbox":{"manageable":false,"resolved_source":"inherited"}}`, want)
+		if rec.Code != http.StatusOK || strings.TrimSpace(rec.Body.String()) != expected {
+			t.Fatalf("unexpected repository readiness response: %d %s", rec.Code, rec.Body.String())
+		}
+	}
+	checkReadiness("custom")
+	if _, err := store.UpsertAccountSecret(state.AccountSecret{ScopeType: state.AccountScopeTypeGitHubInstall, ScopeID: installation.InstallationID, KeyType: state.AccountSecretTypeCacheSecretAccessKey, EncryptedValue: "broken"}); err != nil {
+		t.Fatal(err)
+	}
+	checkReadiness("unavailable")
+
 }
 
 func TestPersonalSandboxManagementPrefersStableGitHubAccountID(t *testing.T) {
@@ -4508,7 +4526,7 @@ func TestSandboxServiceFallsBackToPersonalAccountPreferences(t *testing.T) {
 	if _, err := store.UpsertGitHubInstallation(state.GitHubInstallation{
 		AccountID:      account.ID,
 		InstallationID: 987,
-		AccountLogin:   "miclle",
+		AccountLogin:   "miclle", AccountType: "user", GitHubAccountID: 100,
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -9076,13 +9094,13 @@ func TestUserRunnerSpecsListRequiresSessionAndReturnsScopedCatalog(t *testing.T)
 func TestUserRunnerSpecsCanonicalizesPersonalInstallationToAccountScope(t *testing.T) {
 	store := state.New(t.TempDir())
 	srv := newTestServer(t, store, "", &fakeSandbox{})
-	account, _, err := store.GetAccountByOAuthIdentity("github", "hubot-id")
+	account, _, err := store.EnsureAccountForOAuthIdentity(state.OAuthIdentity{OAuthProvider: "github", OAuthSubject: "100", OAuthLogin: "hubot"}, "user")
 	if err != nil {
 		t.Fatal(err)
 	}
 	installation, err := store.UpsertGitHubInstallation(state.GitHubInstallation{
 		AccountID: account.ID, InstallationID: 987,
-		AccountType: "user", AccountLogin: "hubot",
+		GitHubAccountID: 100, AccountType: "user", AccountLogin: "hubot",
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -9096,7 +9114,7 @@ func TestUserRunnerSpecsCanonicalizesPersonalInstallationToAccountScope(t *testi
 
 	target := fmt.Sprintf("/user/runner-specs?installation_id=%d", installation.ID)
 	req := httptest.NewRequest(http.MethodGet, target, nil)
-	req.AddCookie(testSessionCookie("hubot-id", "hubot", "user"))
+	req.AddCookie(testSessionCookie("100", "hubot", "user"))
 	rec := httptest.NewRecorder()
 	srv.ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK {
@@ -9108,7 +9126,7 @@ func TestUserRunnerSpecsCanonicalizesPersonalInstallationToAccountScope(t *testi
 
 	req = httptest.NewRequest(http.MethodPost, target, strings.NewReader(`{"name":"invalid-group","workflow_labels":["qiniu","group"],"template_id":"template","runner_group":"organization-group","enabled":true}`))
 	req.Header.Set("Content-Type", "application/json")
-	req.AddCookie(testSessionCookie("hubot-id", "hubot", "user"))
+	req.AddCookie(testSessionCookie("100", "hubot", "user"))
 	rec = httptest.NewRecorder()
 	srv.ServeHTTP(rec, req)
 	if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), `"code":"runner_group_not_supported"`) {

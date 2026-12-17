@@ -1,14 +1,10 @@
 # 配置并使用 Cache S3
 
-在 Preferences 中保存 Cache S3，然后在 workflow 中使用 `qiniu/actions-cache@v5`。缓存数据直接写入用户自己的 Bucket，runnerd 不转发字节。
+在 Preferences 中确认 Cache S3 的配置来源，然后在 workflow 中使用 `qiniu/actions-cache@v5`。缓存数据直接写入当前生效的 Bucket，runnerd 不转发字节。
 
 ## 开始前
 
-需要准备：
-
-- 已连接的 GitHub 仓库，以及有效的 Sandbox 服务；
-- 位于所选 Sandbox Region 对应 S3 Region 的 Bucket；
-- 对该 Bucket 有对象读写权限的 AK / SK。
+先连接 GitHub 仓库并确保 Sandbox 服务可用。如果使用平台默认配置，可以直接跳到第 2 步。使用自己的 Bucket 时，还需准备与 Sandbox 区域匹配的 Bucket 和有对象读写权限的 AK / SK。
 
 个人账号在[账号 Preferences](/account/preferences) 配置。组织仓库由 active 组织所有者（`role: admin`）在 `/organizations/{login}/preferences` 配置。普通组织成员和 outside collaborator 只能查看就绪状态，不能读取或保存组织 Cache S3。
 
@@ -18,7 +14,7 @@
 
 官方 `actions/cache` 把缓存存在 GitHub Cache Service。沙箱 runner 不会签发那套凭证，所以官方 cache 在这里不可用，也不应再打开 `actions/setup-go` 自带 cache。
 
-`qiniu/actions-cache@v5` 把缓存写到你在网页上配置的 S3 Bucket：
+`qiniu/actions-cache@v5` 把缓存写到当前生效的 S3 Bucket：
 
 - 数据面直连 S3，runnerd 不转发缓存字节；
 - 凭证是 runnerd 签发的短期 STS，不是长期 AK/SK；
@@ -27,11 +23,16 @@
 
 workflow 的 `key` / `restore-keys` 写法仍接近官方 cache，但 `uses` 必须换成 `qiniu/actions-cache@v5`。
 
-## 1. 在网页上配置 Cache S3
+## 1. 查看 Cache S3 配置来源
 
-Cache S3 没有全局配置，每个账号或组织都要自己填。个人账号打开[账号 Preferences](/account/preferences)；组织仓库由 active 组织所有者（`role: admin`）打开 `/organizations/{login}/preferences`。
+在个人或组织的 Preferences 中查看 **Cache S3** 卡片右上角的状态。
 
-先选择并保存 Sandbox 服务区域，再填写 **Cache S3**：
+- **使用平台默认配置** 表示可以直接使用缓存，无需填写密钥。平台按 GitHub App 安装隔离缓存路径。
+- **已配置** 表示正在使用自己的 Bucket。移除自定义配置后，符合授权和区域条件的账号会自动恢复使用平台默认配置。
+- **区域不匹配** 表示当前 Sandbox 与平台缓存对应的 S3 区域不同。可自行配置当前区域的 Bucket。
+- **未配置** 表示当前没有可用的缓存配置。请检查 Sandbox 服务和区域映射，再配置自己的 Bucket 或联系管理员。
+
+自定义配置优先于平台默认配置。下方表单只显示自己的配置，不会显示平台的 Bucket、Prefix 或密钥。
 
 | 字段 | 谁填 | 说明 |
 | --- | --- | --- |
@@ -41,7 +42,7 @@ Cache S3 没有全局配置，每个账号或组织都要自己填。个人账�
 | Access Key ID | 用户填写 | 对该 Bucket 有对象读写权限的 AK |
 | Secret Access Key | 用户填写 | 对应 SK。保存后加密存储，页面不再回显 |
 
-保存后，页面只会显示“已配置”，不会再次给出完整密钥。替换时重新输入新的 AK/SK。如果提示所选区域未配置 S3 Endpoint，请联系 runnerd 管理员补齐 `sandbox.regions` 的 `s3_region` 和 `s3_endpoint`。
+保存后，页面不会回显密钥。替换时重新输入新的 AK/SK。如果提示所选区域未配置 S3 Endpoint，请联系 runnerd 管理员补齐 `sandbox.regions` 的 `s3_region` 和 `s3_endpoint`。
 
 也可以使用 IAM 子账号，而不是主账号密钥。在 [IAM 概览](https://portal.qiniu.com/iam/overview) 创建用户，并分配：
 
@@ -129,7 +130,7 @@ cache:
 
 每个 region 必须包含 `id`、`label` 和 `sandbox_api_url`。`s3_region` 与 `s3_endpoint` 必须成对出现；只有两者都配置的区域才支持 Cache S3。Endpoint 可能只在 Sandbox 内网可达，所以 runnerd 保存用户配置时只校验格式，不从控制面探测 Bucket。
 
-每次启动沙箱时，runnerd 校验 Workflow Run 上下文并注入限定范围的 `RUNS_ON_S3_*` 凭据。每次 STS 有效期最多一小时，配套更新后的 `qiniu/actions-cache` 会自动刷新，支持长任务及 post-job 缓存保存；需要时仍可保留 24 小时 Sandbox 超时。请先发布配套 Action 再部署 runnerd，固定旧 Action commit 的工作流需更新引用。自定义脚本中的静态 AWS 凭据不会自动刷新。
+runnerd 在沙箱启动时校验 Workflow Run 上下文。首次签发和续签前，runnerd 向 GitHub 确认原 Job 正在指定 Runner 上运行。核验通过后，Job 启动钩子才会注入限定范围的 `RUNS_ON_S3_*` 凭据。每次 STS 有效期最多一小时，配套更新后的 `qiniu/actions-cache` 会自动刷新，支持长任务及 post-job 缓存保存；需要时仍可保留 24 小时 Sandbox 超时。请先发布配套 Action 再部署 runnerd，固定旧 Action commit 的工作流需更新引用。启动钩子保留工作流自己的 `AWS_*` 变量。请使用 `RUNS_ON_S3_*` 读取缓存凭据。自定义脚本中的静态凭据不会自动刷新。
 
 Sandbox 必须能访问 runnerd 站点的 HTTPS `/cache/credentials` 端点。运维可通过 `cache.credentials_url` 覆盖地址，默认使用 OAuth 回调地址的站点 origin。工作流无需配置额外 secret。停止或重试任务、修改缓存配置后，将拒绝继续刷新。STS 失败可在 Runner 日志时间线的 `cache_sts` 阶段查看。
 

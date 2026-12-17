@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -48,7 +49,7 @@ func newCacheS3(config cacheS3Config) (*cacheS3, error) {
 // cacheStorageForInstallation resolves the cache S3 configuration for a
 // GitHub installation ID. Installation-scoped configuration wins; a personal
 // installation without its own configuration falls back to the account scope.
-func (s *Server) cacheStorageForInstallation(installationID int64, sandboxAPIURL string) (*cacheS3, error) {
+func (s *Server) cacheStorageForInstallation(ctx context.Context, installationID int64, sandboxAPIURL string) (*cacheS3, error) {
 	if installationID <= 0 {
 		return nil, fmt.Errorf("invalid cache installation id")
 	}
@@ -64,11 +65,16 @@ func (s *Server) cacheStorageForInstallation(installationID int64, sandboxAPIURL
 	if err != nil {
 		return nil, err
 	}
-	if !ok {
-		return nil, state.ErrCacheServiceNotConfigured
+	if ok {
+		storage, err = s.cacheStorageForScope(accountPreferenceScope{Type: state.AccountScopeTypeAccount, ID: accountID}, sandboxAPIURL)
+		if !errors.Is(err, state.ErrCacheServiceNotConfigured) {
+			return storage, err
+		}
 	}
-	return s.cacheStorageForScope(accountPreferenceScope{Type: state.AccountScopeTypeAccount, ID: accountID}, sandboxAPIURL)
+	return s.adminCacheStorage(ctx, installationID, sandboxAPIURL)
 }
+
+var errCacheCustomUnreadable = errors.New("invalid custom cache configuration")
 
 func (s *Server) cacheStorageForScope(scope accountPreferenceScope, sandboxAPIURL string) (*cacheS3, error) {
 	preference, err := s.store.GetAccountPreference(scope.Type, scope.ID, accountPreferenceNamespaceCache, accountPreferenceKeyCacheS3)
@@ -105,20 +111,21 @@ func (s *Server) cacheStorageForScope(scope accountPreferenceScope, sandboxAPIUR
 	}
 	accessKeyValue, err := decryptSecret(accessKey.EncryptedValue, s.cfg.AuthEncryptionKey.Value())
 	if err != nil {
-		return nil, err
+		return nil, errCacheCustomUnreadable
 	}
 	secretKeyValue, err := decryptSecret(secretKey.EncryptedValue, s.cfg.AuthEncryptionKey.Value())
 	if err != nil {
-		return nil, err
+		return nil, errCacheCustomUnreadable
 	}
 	storage, err := newCacheS3(cacheS3Config{
 		Region: mappedRegion, Bucket: value.Bucket, Prefix: value.Prefix, Endpoint: mappedEndpoint,
 		AccessKeyID: accessKeyValue, SecretAccessKey: secretKeyValue,
 	})
-	if storage != nil {
-		storage.scope = scope
+	if err != nil {
+		return nil, errCacheCustomUnreadable
 	}
-	return storage, err
+	storage.scope = scope
+	return storage, nil
 }
 
 func (s *Server) cacheS3SettingsForSandboxAPIURL(apiURL string) (string, string, bool) {

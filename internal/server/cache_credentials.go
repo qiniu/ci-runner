@@ -21,6 +21,8 @@ const cacheCredentialsPath = "/cache/credentials"
 // The encrypted capability carries no credentials. Its immutable policy is
 // independent of mutable branch/PR metadata, server restarts and watch takeover.
 type cacheRefreshGrant struct {
+	JobID          int64    `json:"job_id"`
+	RunnerName     string   `json:"runner_name"`
 	RequestID      string   `json:"request"`
 	AttemptID      string   `json:"attempt"`
 	InstallationID int64    `json:"installation"`
@@ -119,12 +121,12 @@ func (s *Server) cacheRefreshKey() string {
 	return "runnerd-cache-refresh-v1\x00" + s.cfg.AuthEncryptionKey.Value()
 }
 
-func (s *Server) issueCacheRefresh(req state.RunnerRequest, st state.RunnerState, storage *cacheS3, decision cacheScopeDecision, initial CacheSTSCredentials) (string, string, error) {
+func (s *Server) issueCacheRefresh(req state.RunnerRequest, st state.RunnerState, storage *cacheS3, decision cacheScopeDecision) (string, string, error) {
 	endpoint, err := s.cacheCredentialsURL()
 	if err != nil {
 		return "", "", err
 	}
-	if st.ProvisionAttemptID == "" || req.GitHubInstallationID <= 0 {
+	if req.JobID <= 0 || req.RunnerName == "" || len(decision.ReadScopes) == 0 || st.ProvisionAttemptID == "" || req.GitHubInstallationID <= 0 {
 		return "", "", errors.New("cache refresh requires an execution attempt")
 	}
 	lifetime := s.cfg.SandboxTimeout
@@ -132,7 +134,7 @@ func (s *Server) issueCacheRefresh(req state.RunnerRequest, st state.RunnerState
 		lifetime = time.Hour
 	}
 	grant := cacheRefreshGrant{
-		RequestID: req.ID, AttemptID: st.ProvisionAttemptID, InstallationID: req.GitHubInstallationID,
+		JobID: req.JobID, RunnerName: req.RunnerName, RequestID: req.ID, AttemptID: st.ProvisionAttemptID, InstallationID: req.GitHubInstallationID,
 		Repository: req.RepositoryFullName, Configuration: cacheConfigurationFingerprint(storage),
 		BasePrefix: storage.prefix + "/" + req.RepositoryFullName, WriteScope: decision.WriteScope,
 		ReadScopes: decision.ReadScopes, ExpiresAt: time.Now().Add(lifetime + cacheSTSHeadroom).Unix(),
@@ -145,19 +147,24 @@ func (s *Server) issueCacheRefresh(req state.RunnerRequest, st state.RunnerState
 	if err != nil {
 		return "", "", err
 	}
-	s.cacheCredentials.put(sha256.Sum256(encoded), cachedCacheCredentials{
-		credentials: initial, retryAt: cacheCredentialsRetryAt(initial.Expiration), retainUntil: time.Unix(grant.ExpiresAt, 0),
-	})
 	return endpoint, token, nil
 }
 
-func (s *Server) validateCacheGrant(grant cacheRefreshGrant) (*cacheS3, error) {
+var errCacheAttemptStarting = errors.New("cache attempt starting")
+
+func (s *Server) validateCacheGrant(ctx context.Context, grant cacheRefreshGrant) (*cacheS3, error) {
 	if grant.RequestID == "" || grant.AttemptID == "" || grant.InstallationID <= 0 || time.Now().Unix() >= grant.ExpiresAt {
 		return nil, state.ErrConflict
 	}
 	st, err := s.store.ReadState(grant.RequestID)
 	if err != nil {
 		return nil, err
+	}
+	if grant.JobID <= 0 || grant.JobID != st.WorkflowJobID || grant.RunnerName == "" || st.RunnerName != grant.RunnerName || (st.AssignedJobID != 0 && st.AssignedJobID != grant.JobID) {
+		return nil, state.ErrConflict
+	}
+	if st.Status == state.StatusCreating && st.ProvisionAttemptID == grant.AttemptID && !st.ManualStopRequested {
+		return nil, errCacheAttemptStarting
 	}
 	if st.Status != state.StatusRunning || st.ManualStopRequested || st.ProvisionAttemptID != grant.AttemptID || st.SandboxID == "" || st.ProcessPID == 0 {
 		return nil, state.ErrConflict
@@ -169,7 +176,7 @@ func (s *Server) validateCacheGrant(grant cacheRefreshGrant) (*cacheS3, error) {
 	if req.GitHubInstallationID != grant.InstallationID || req.RepositoryFullName != grant.Repository {
 		return nil, state.ErrConflict
 	}
-	storage, err := s.cacheStorageForInstallation(grant.InstallationID, req.SandboxAPIURL)
+	storage, err := s.cacheStorageForInstallation(ctx, grant.InstallationID, req.SandboxAPIURL)
 	if err != nil {
 		return nil, err
 	}
@@ -196,7 +203,17 @@ func (s *Server) handleCacheCredentials(w http.ResponseWriter, r *http.Request) 
 		writeError(w, http.StatusUnauthorized, "invalid cache capability")
 		return
 	}
-	storage, err := s.validateCacheGrant(grant)
+	bootstrap := r.Header.Get("X-Runnerd-Cache-Bootstrap") == "1"
+	storage, err := s.validateCacheGrant(r.Context(), grant)
+	// A fast hook can reach runnerd just before the running transition commits.
+	for i := 0; bootstrap && errors.Is(err, errCacheAttemptStarting) && i < 8; i++ {
+		select {
+		case <-r.Context().Done():
+			return
+		case <-time.After(250 * time.Millisecond):
+		}
+		storage, err = s.validateCacheGrant(r.Context(), grant)
+	}
 	if err != nil {
 		writeError(w, http.StatusForbidden, "cache capability is no longer available")
 		return
@@ -212,10 +229,35 @@ func (s *Server) handleCacheCredentials(w http.ResponseWriter, r *http.Request) 
 		// Provider work remains bounded even if every caller disconnects.
 		ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 10*time.Second)
 		defer cancel()
+		// Registration does not guarantee which job an ephemeral runner picks up.
+		// Never trust the caller or a delayed webhook as evidence of assignment.
+		if s.gh == nil {
+			return nil, state.ErrConflict
+		}
+		for attempt := 0; ; attempt++ {
+			job, lookupErr := s.gh.GetWorkflowJob(ctx, grant.Repository, grant.JobID)
+			if lookupErr != nil || job.ID != grant.JobID {
+				return nil, state.ErrConflict
+			}
+			if job.Status == "in_progress" && job.RunnerName == grant.RunnerName {
+				break
+			}
+			if attempt >= 3 || (job.Status != "queued" && job.Status != "in_progress") || job.RunnerName != "" {
+				return nil, state.ErrConflict
+			}
+			select {
+			case <-ctx.Done():
+				return nil, state.ErrConflict
+			case <-time.After(500 * time.Millisecond):
+			}
+		}
+		if _, err := s.validateCacheGrant(ctx, grant); err != nil {
+			return nil, state.ErrConflict
+		}
 		// Refresh lifetime is independent of job lifetime, including the final
 		// post-job save. The grant controls issuance, not revocation of STS
 		// credentials already issued.
-		duration := int(cacheSTSMaxDuration.Seconds())
+		duration := cacheSTSDurationSeconds(s.cfg.SandboxTimeout)
 		credentials, err := generateCacheSTS(ctx, cacheSTSCredentialConfig{
 			Bucket: storage.bucket, AccessKeyID: storage.accessKeyID, SecretAccessKey: storage.secretKey,
 		}, grant.BasePrefix, grant.WriteScope, grant.ReadScopes, s.cfg.CacheSTSEndpoint, duration, s.cacheSTS)
@@ -223,15 +265,19 @@ func (s *Server) handleCacheCredentials(w http.ResponseWriter, r *http.Request) 
 		if err != nil {
 			entry.retryAt = time.Now().Add(30 * time.Second)
 			// Recheck before retaining evidence from an external call.
-			if _, currentErr := s.validateCacheGrant(grant); currentErr == nil {
-				s.recordCacheFailure(r.Context(), grant.RequestID, grant.AttemptID, "refresh", err)
+			if _, currentErr := s.validateCacheGrant(ctx, grant); currentErr == nil {
+				phase := "refresh"
+				if bootstrap {
+					phase = "initial_credentials"
+				}
+				s.recordCacheFailure(ctx, grant.RequestID, grant.AttemptID, phase, err)
 			}
 		}
 		s.cacheCredentials.put(key, entry)
 		return credentials, err
 	})
 	// Never return a credential after an intervening stop, retry or config edit.
-	if _, currentErr := s.validateCacheGrant(grant); currentErr != nil {
+	if _, currentErr := s.validateCacheGrant(r.Context(), grant); currentErr != nil || errors.Is(err, state.ErrConflict) {
 		writeError(w, http.StatusForbidden, "cache capability is no longer available")
 		return
 	}
@@ -240,5 +286,46 @@ func (s *Server) handleCacheCredentials(w http.ResponseWriter, r *http.Request) 
 		writeError(w, http.StatusServiceUnavailable, cacheFailureReason(err))
 		return
 	}
-	writeJSON(w, http.StatusOK, result.(CacheSTSCredentials))
+	credentials := result.(CacheSTSCredentials)
+	if bootstrap {
+		endpoint, err := s.cacheCredentialsURL()
+		body, encodeErr := cacheJobEnvironment(storage, grant, credentials, endpoint, token)
+		if err != nil || encodeErr != nil {
+			writeError(w, http.StatusServiceUnavailable, "cache environment unavailable")
+			return
+		}
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		_, _ = w.Write([]byte(body))
+		return
+	}
+	writeJSON(w, http.StatusOK, credentials)
+}
+
+// Only fixed names and single-line values may enter the Runner's GITHUB_ENV file.
+func cacheJobEnvironment(storage *cacheS3, g cacheRefreshGrant, c CacheSTSCredentials, endpoint, token string) (string, error) {
+	reads, err := cacheScopePrefixesJSON(g.BasePrefix, g.ReadScopes)
+	if err != nil {
+		return "", err
+	}
+	lines := []string{
+		"RUNS_ON_S3_BUCKET_CACHE=" + storage.bucket,
+		"RUNS_ON_S3_BUCKET_ENDPOINT=" + storage.endpoint,
+		"RUNS_ON_AWS_REGION=" + storage.region,
+		"RUNS_ON_S3_FORCE_PATH_STYLE=true",
+		"RUNS_ON_S3_CACHE_READ_PREFIXES=" + reads,
+		"RUNS_ON_S3_CREDENTIALS_URL=" + endpoint,
+		"RUNS_ON_S3_CREDENTIALS_TOKEN=" + token,
+		"RUNS_ON_S3_ACCESS_KEY_ID=" + c.AccessKeyID,
+		"RUNS_ON_S3_SECRET_ACCESS_KEY=" + c.SecretAccessKey,
+		"RUNS_ON_S3_SESSION_TOKEN=" + c.SessionToken,
+	}
+	if g.WriteScope != "" {
+		lines = append(lines, "RUNS_ON_S3_CACHE_WRITE_PREFIX="+g.BasePrefix+"/"+g.WriteScope)
+	}
+	for _, line := range lines {
+		if _, value, _ := strings.Cut(line, "="); strings.TrimSpace(value) == "" || strings.ContainsAny(line, "\r\n\x00") {
+			return "", errors.New("invalid cache environment value")
+		}
+	}
+	return strings.Join(lines, "\n") + "\n", nil
 }

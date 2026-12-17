@@ -97,6 +97,9 @@ export function createLatestUserLoadGate() {
       }
       return generation
     },
+    current() {
+      return generation
+    },
     isCurrent(candidate: number | undefined) {
       return candidate === generation
     },
@@ -246,6 +249,7 @@ const adminResourcesBySection: Record<AdminSection, readonly AdminDataResource[]
   runner_requests: ["runner_requests", "runner_request_metrics", "runner_specs"],
   runner_specs: ["runner_specs"],
   sandbox_service: [],
+  cache_service: [],
   match: [],
   audit: ["audit_events"],
   diagnostics: [],

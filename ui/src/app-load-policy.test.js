@@ -28,6 +28,7 @@ describe("app load policy", () => {
     ["accounts", []],
     ["github_accounts", []],
     ["sandbox_service", []],
+    ["cache_service", []],
     ["match", []],
     ["diagnostics", []],
   ])("loads only data used by the %s admin section", (section, expected) => {

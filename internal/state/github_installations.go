@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -46,20 +47,28 @@ func (s *DBStore) AccountScopeForPersonalGitHubInstallation(installationID int64
 		return 0, false, ErrNotFound
 	}
 	var rows []struct {
-		AccountID int64 `gorm:"column:account_id"`
+		AccountID       int64
+		GitHubAccountID int64  `gorm:"column:github_account_id"`
+		OAuthSubject    string `gorm:"column:oauth_subject"`
 	}
 	if err := db.Table("github_installations AS gi").
-		Select("gi.account_id").
-		Joins("JOIN oauth_identities AS oi ON oi.account_id = gi.account_id AND oi.oauth_provider = ? AND LOWER(oi.oauth_login) = LOWER(gi.account_login)", "github").
-		Where("gi.installation_id = ? AND gi.account_login != ''", installationID).
-		Limit(1).
+		Select("gi.account_id, gi.github_account_id, oi.oauth_subject").
+		Joins("JOIN oauth_identities AS oi ON oi.account_id = gi.account_id AND oi.oauth_provider = ?", "github").
+		Where("gi.installation_id = ? AND LOWER(gi.account_type) = ? AND gi.github_account_id > 0", installationID, "user").
 		Scan(&rows).Error; err != nil {
 		return 0, false, err
 	}
-	if len(rows) == 0 || rows[0].AccountID <= 0 {
-		return 0, false, nil
+	// Compare canonical decimal subjects in Go to avoid database type coercion.
+	var owner int64
+	for _, row := range rows {
+		if row.AccountID > 0 && strconv.FormatInt(row.GitHubAccountID, 10) == row.OAuthSubject {
+			if owner != 0 && owner != row.AccountID {
+				return 0, false, nil
+			}
+			owner = row.AccountID
+		}
 	}
-	return rows[0].AccountID, true, nil
+	return owner, owner > 0, nil
 }
 
 func (s *DBStore) ListGitHubInstallationAccounts() ([]GitHubInstallationAccount, error) {

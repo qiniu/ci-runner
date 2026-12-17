@@ -1,5 +1,5 @@
 import { type FormEvent, useCallback, useEffect, useMemo, useState } from "react"
-import { Building2, KeyRound, Plus, RefreshCw, Save, ShieldCheck, Trash2, UserRound, X } from "lucide-react"
+import { KeyRound, Save, Trash2 } from "lucide-react"
 import { toast } from "sonner"
 import { useTranslation } from "react-i18next"
 
@@ -13,15 +13,9 @@ import {
   sandboxServiceDefaultAPIURL,
   sandboxServiceDefaultStatus,
 } from "@/components/sandbox-service-default-utils"
-import { Badge } from "@/components/ui/badge"
+import { ServiceDefaultAudience, ServiceDefaultHeader, ServiceDefaultSwitch } from "@/components/service-default-controls"
 import { Button } from "@/components/ui/button"
-import {
-  Card,
-  CardContent,
-  CardDescription,
-  CardHeader,
-  CardTitle,
-} from "@/components/ui/card"
+import { Card, CardContent } from "@/components/ui/card"
 import {
   Dialog,
   DialogClose,
@@ -40,9 +34,6 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select"
-import { Switch } from "@/components/ui/switch"
-import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
-import { cn } from "@/lib/utils"
 
 type Request = (url: string, options?: RequestInit) => Promise<unknown>
 
@@ -200,168 +191,44 @@ export function SandboxServiceDefaultSection({ request }: { request: Request }) 
 
   return (
     <Card className="min-w-0 gap-0 py-0">
-      <CardHeader className="border-b px-5 py-4">
-        <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
-          <div className="min-w-0">
-            <CardTitle className="flex items-center gap-2 text-base">
-              <ShieldCheck className="size-4 text-primary" />
-              {t("admin.sandboxDefault")}
-            </CardTitle>
-            <CardDescription className="mt-1">
-              {t("admin.sandboxDefaultDescription")}
-            </CardDescription>
-          </div>
-          <div className="flex items-center gap-2">
-            <Badge variant={status === "Enabled" ? "success" : status === "Incomplete" ? "warning" : "outline"}>
-              {t(status === "Enabled" ? "admin.sandboxDefaultEnabled" : status === "Incomplete" ? "admin.sandboxDefaultIncomplete" : "admin.sandboxDefaultDisabled")}
-            </Badge>
-            <Button type="button" variant="outline" size="icon" onClick={() => void load()} disabled={busy} title={t("common.refresh")}>
-              <RefreshCw className={cn("size-4", loading && "animate-spin")} />
-            </Button>
-          </div>
-        </div>
-      </CardHeader>
+      <ServiceDefaultHeader
+        title={t("admin.sandboxDefault")}
+        description={t("admin.sandboxDefaultDescription")}
+        status={status}
+        onRefresh={load}
+        busy={busy}
+        loading={loading}
+      />
 
       <form onSubmit={save}>
         <CardContent className="grid gap-6 p-5">
-          <div className="flex flex-col gap-3 border-b pb-5 sm:flex-row sm:items-center sm:justify-between">
-            <div className="min-w-0">
-              <Label htmlFor="sandbox-default-enabled" className="text-sm font-medium">
-                {t("admin.enableFallback")}
-              </Label>
-              <p className="mt-1 text-sm text-muted-foreground">
-                {t("admin.fallbackPrecedence")}
-              </p>
-            </div>
-            <Switch
-              id="sandbox-default-enabled"
-              checked={enabled}
-              onCheckedChange={(checked) => {
-                setEnabled(checked)
-                setError("")
-              }}
-              disabled={busy}
-            />
-          </div>
+          <ServiceDefaultSwitch
+            id="sandbox-default-enabled"
+            label={t("admin.enableFallback")}
+            description={t("admin.fallbackPrecedence")}
+            enabled={enabled}
+            busy={busy}
+            onChange={checked => {
+              setEnabled(checked)
+              setError("")
+            }}
+          />
 
-          <div className="grid gap-4 border-b pb-5">
-            <div className="flex min-w-0 flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
-              <div className="min-w-0">
-                <Label className="text-sm font-medium">{t("admin.availability")}</Label>
-                <p className="mt-1 text-sm text-muted-foreground">
-                  {t("admin.availabilityDescription")}
-                </p>
-              </div>
-              <div className="inline-flex max-w-full self-start rounded-md border bg-muted/30 p-0.5 sm:shrink-0 sm:self-auto" role="radiogroup" aria-label={t("admin.sandboxDefaultAvailability")}>
-                {(["all", "selected"] as const).map((mode) => (
-                  <Button
-                    key={mode}
-                    type="button"
-                    size="sm"
-                    variant="ghost"
-                    role="radio"
-                    aria-checked={audienceMode === mode}
-                    className={cn("h-8 rounded-[5px] px-3", audienceMode === mode && "bg-background shadow-sm hover:bg-background")}
-                    onClick={() => {
-                      setAudienceMode(mode)
-                      setError("")
-                    }}
-                    disabled={busy}
-                  >
-                    {mode === "all" ? t("admin.allAccounts") : t("admin.selectedAccounts")}
-                  </Button>
-                ))}
-              </div>
-            </div>
-
-            {audienceMode === "selected" ? (
-              <div className="grid min-w-0 gap-3">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <span className="text-sm font-medium">
-                    {config.audiences.length === 0
-                      ? t("admin.noGitHubAccountsSelected")
-                      : t("admin.availableSelectedAccounts", { count: config.audiences.length })}
-                  </span>
-                  {config.audiences.length === 0 ? <Badge variant="warning">{t("admin.matchesNobody")}</Badge> : null}
-                </div>
-                <div className="flex min-w-0 gap-2">
-                    <Input
-                      value={candidateLogin}
-                      onChange={(event) => setCandidateLogin(event.target.value)}
-                      onKeyDown={(event) => {
-                        if (event.key === "Enter") {
-                          event.preventDefault()
-                          void addAudience()
-                        }
-                      }}
-                      list="sandbox-audience-account-suggestions"
-                      aria-label={t("admin.githubAccount")}
-                      placeholder={t("admin.githubAccountPlaceholder")}
-                      autoComplete="off"
-                      disabled={busy}
-                    />
-                    <datalist id="sandbox-audience-account-suggestions">
-                      {availableAccounts.map((account) => (
-                        <option key={`${account.account_type}:${account.github_account_id}`} value={account.account_login}>
-                          {account.account_type === "organization" ? t("admin.organization") : t("common.user")}
-                        </option>
-                      ))}
-                    </datalist>
-                    <Tooltip>
-                      <TooltipTrigger asChild>
-                        <Button
-                          type="button"
-                          size="icon"
-                          variant="outline"
-                          onClick={() => void addAudience()}
-                          disabled={busy || !normalizeSandboxAudienceLogin(candidateLogin)}
-                        >
-                          <Plus className="size-4" />
-                          <span className="sr-only">{t("admin.addGitHubAccount")}</span>
-                        </Button>
-                      </TooltipTrigger>
-                      <TooltipContent>{t("admin.addGitHubAccount")}</TooltipContent>
-                    </Tooltip>
-                </div>
-
-                {config.audiences.length > 0 ? (
-                  <div className="divide-y rounded-md border">
-                    {config.audiences.map((audience) => (
-                      <div key={audience.id} className="flex min-w-0 items-center gap-3 px-3 py-2.5">
-                        {audience.account_type === "organization" ? (
-                          <Building2 className="size-4 shrink-0 text-muted-foreground" />
-                        ) : (
-                          <UserRound className="size-4 shrink-0 text-muted-foreground" />
-                        )}
-                        <div className="min-w-0 flex-1">
-                          <div className="truncate text-sm font-medium">{audience.account_login}</div>
-                          <div className="truncate text-xs text-muted-foreground">
-                            {t("admin.githubAccountID", {
-                              type: audience.account_type === "organization" ? t("admin.organization") : t("common.user"),
-                              id: audience.github_account_id,
-                            })}
-                          </div>
-                        </div>
-                        <Tooltip>
-                          <TooltipTrigger asChild>
-                            <Button type="button" size="icon" variant="ghost" className="size-8" onClick={() => void removeAudience(audience.id)} disabled={busy}>
-                              <X className="size-4" />
-                              <span className="sr-only">{t("admin.removeNamedAccount", { login: audience.account_login })}</span>
-                            </Button>
-                          </TooltipTrigger>
-                          <TooltipContent>{t("admin.removeAccount")}</TooltipContent>
-                        </Tooltip>
-                      </div>
-                    ))}
-                  </div>
-                ) : (
-                  <p className="text-sm text-muted-foreground">
-                    {t("admin.noSelectedGitHubAccounts")}
-                  </p>
-                )}
-              </div>
-            ) : null}
-          </div>
+          <ServiceDefaultAudience
+            groupLabel={t("admin.sandboxDefaultAvailability")}
+            audienceMode={audienceMode}
+            setAudienceMode={mode => {
+              setAudienceMode(mode)
+              setError("")
+            }}
+            audiences={config.audiences}
+            availableAccounts={availableAccounts}
+            candidateLogin={candidateLogin}
+            setCandidateLogin={setCandidateLogin}
+            addAudience={addAudience}
+            removeAudience={account => removeAudience(account.id)}
+            busy={busy}
+          />
 
           <div className="grid gap-5 xl:grid-cols-[minmax(240px,0.8fr)_minmax(300px,1.2fr)]">
             <div className="grid min-w-0 content-start gap-2">

@@ -17,6 +17,7 @@ import { RunnerJobDetail } from "@/components/runner-job-detail"
 import { adminRequestTimeoutMs, createAdminResourceLoader } from "@/admin-resource-loader"
 import { RunnerRequestsSection } from "@/components/runner-requests-section"
 import { RunnerSpecsSection } from "@/components/runner-specs-section"
+import { CacheServiceDefaultSection } from "@/components/cache-service-default-section"
 import { SandboxServiceDefaultSection } from "@/components/sandbox-service-default-section"
 import { SandboxRegionsContext, fetchSandboxRegions, type SandboxRegion } from "@/components/sandbox-catalog-utils"
 import { SiteHeader } from "@/components/site-header"
@@ -194,7 +195,7 @@ function App() {
   const userRunnerPageGate = useRef(createUserRunnerPageGate()).current
   const [loadingUserRunnerHistory, setLoadingUserRunnerHistory] = useState(false)
   const [githubApp, setGitHubApp] = useState<GitHubAppConfig | null>(null)
-  const [scopedUserPreferences, setScopedUserPreferences] = useState<{ account: string; scope: string; value: UserPreferences } | null>(null)
+  const [scopedUserPreferences, setScopedUserPreferences] = useState<{ account: string; scope: string; readinessOnly?: boolean; value: UserPreferences } | null>(null)
   const [scopedProductTourOnboarding, setScopedProductTourOnboarding] = useState<{ account: string; value: ProductTourOnboarding } | null>(null)
   const [authorizedRepositories, setAuthorizedRepositories] = useState<Record<number, string[]>>({})
   const [repositoryErrors, setRepositoryErrors] = useState<Record<number, string>>({})
@@ -227,8 +228,11 @@ function App() {
   // Child effects may start requests immediately after an account switch.
   useLayoutEffect(() => { requestAccountRef.current = currentAccount }, [currentAccount])
   const currentGithubApp = githubAppLoad?.account === currentAccount ? githubApp : null
-  const userPreferences = scopedUserPreferences?.account === currentAccount ? scopedUserPreferences.value : null
-  const userPreferencesScope = scopedUserPreferences?.account === currentAccount ? scopedUserPreferences.scope : ""
+  const selectedRepositoryAccountLogin = repositoryAccountLogin(locationPath, authSession.login)
+  const currentPreferences = scopedUserPreferences?.account === currentAccount &&
+    Boolean(scopedUserPreferences.readinessOnly) === Boolean(selectedRepositoryAccountLogin) ? scopedUserPreferences : null
+  const userPreferences = currentPreferences?.value ?? null
+  const userPreferencesScope = currentPreferences?.scope ?? ""
   const productTourOnboarding = scopedProductTourOnboarding?.account === currentAccount ? scopedProductTourOnboarding.value : null
 
   const invalidateRunnerRequestPage = useCallback(() => {
@@ -401,7 +405,6 @@ function App() {
   const accountSettingsRoute = parseAccountSettingsRoute(locationPath, authSession.login)
   const accountSettingsLogin = accountSettingsRoute?.accountLogin
   const accountSettingsTab = accountSettingsRoute?.tab
-  const selectedRepositoryAccountLogin = repositoryAccountLogin(locationPath, authSession.login)
   const selectedRepositoryInstallation = selectRepositoryInstallation(
     currentGithubApp?.installations ?? [],
     selectedRepositoryAccountLogin,
@@ -781,12 +784,14 @@ function App() {
               ? undefined
               : repositoryInstallation?.id
             : settingsPreferenceInstallationID(nextApp.installations, nextRoute?.accountLogin, authSession.login)
-          return request(userPreferencesPath(installationID))
+          const preferencesPath = userPreferencesPath(installationID)
+          return request(repositoryLogin ? `${preferencesPath}${installationID ? "&" : "?"}view=readiness` : preferencesPath)
             .then((preferencesData) => {
               if (!userLoadGate.isCurrent(loadID)) return
               setScopedUserPreferences({
                 account,
                 scope: installationID ? `github_installation:${installationID}` : "account",
+                readinessOnly: Boolean(repositoryLogin),
                 value: preferencesData as UserPreferences,
               })
             })
@@ -941,42 +946,50 @@ function App() {
     mode: "custom" | "inherit" = "custom",
     replaceInheritedSource = false,
   ) => {
+    const loadID = userLoadGate.current()
     const account = authSession.login ?? ""
     const preferences = (await request(userPreferencesPath(installationID, "/user/preferences/sandbox"), {
       method: "PUT",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ mode, api_url: apiURL, api_key: apiKey, replace_inherited_source: replaceInheritedSource }),
     })) as UserPreferences
+    if (!userLoadGate.isCurrent(loadID)) return
     setScopedUserPreferences({ account, scope: installationID ? `github_installation:${installationID}` : "account", value: preferences })
     toast.success(appI18n.t("app.sandboxSaved"))
-  }, [authSession.login, request])
+  }, [authSession.login, userLoadGate, request])
 
   const saveCacheConfig = useCallback(async (input: { bucket: string; prefix: string; access_key_id: string; secret_access_key: string }, installationID?: number) => {
+    const loadID = userLoadGate.current()
     const account = authSession.login ?? ""
     const preferences = (await request(userPreferencesPath(installationID, "/user/preferences/cache"), {
       method: "PUT",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(input),
     })) as UserPreferences
+    if (!userLoadGate.isCurrent(loadID)) return
     setScopedUserPreferences({ account, scope: installationID ? `github_installation:${installationID}` : "account", value: preferences })
     toast.success(t("user.cacheS3SettingsSaved"))
-  }, [authSession.login, request, t])
+  }, [authSession.login, userLoadGate, request, t])
 
   const deleteCacheConfig = useCallback(async (installationID?: number) => {
+    const loadID = userLoadGate.current()
     const account = authSession.login ?? ""
     const preferences = (await request(userPreferencesPath(installationID, "/user/preferences/cache"), { method: "DELETE" })) as UserPreferences
+    if (!userLoadGate.isCurrent(loadID)) return
     setScopedUserPreferences({ account, scope: installationID ? `github_installation:${installationID}` : "account", value: preferences })
     toast.success(t("user.cacheS3SettingsRemoved"))
-  }, [authSession.login, request, t])
+  }, [authSession.login, userLoadGate, request, t])
 
   const deleteSandboxAPIKey = useCallback(async (installationID?: number) => {
+    const loadID = userLoadGate.current()
     const account = authSession.login ?? ""
     const preferences = (await request(userPreferencesPath(installationID, "/user/preferences/sandbox-api-key"), {
       method: "DELETE",
     })) as UserPreferences
+    if (!userLoadGate.isCurrent(loadID)) return
     setScopedUserPreferences({ account, scope: installationID ? `github_installation:${installationID}` : "account", value: preferences })
     toast.success(appI18n.t("app.apiKeyRemoved"))
-  }, [authSession.login, request])
+  }, [authSession.login, userLoadGate, request])
 
   const {
     runnerSpecOpen,
@@ -1519,6 +1532,8 @@ function App() {
           {section === "sandbox_service" ? (
             <SandboxServiceDefaultSection request={request} />
           ) : null}
+
+          {section === "cache_service" ? <CacheServiceDefaultSection request={request} /> : null}
 
           {section === "match" ? (
             <MatchSection

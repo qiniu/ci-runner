@@ -1,14 +1,10 @@
 # Configure and use Cache S3
 
-Save Cache S3 in Preferences, then use `qiniu/actions-cache@v5` in the workflow. Cache bytes go directly to the user bucket. runnerd does not proxy them.
+Check the Cache S3 source in Preferences, then use `qiniu/actions-cache@v5` in the workflow. Cache bytes go directly to the active bucket. runnerd does not proxy them.
 
 ## Before you start
 
-You need:
-
-- a connected GitHub repository with an effective Sandbox service;
-- a bucket in the S3 region that matches the selected Sandbox region;
-- an access key and secret with object read and write permission on that bucket.
+Connect the repository and ensure its Sandbox service is ready. If you use the platform default, skip to step 2. For a custom configuration, prepare a bucket in the matching S3 region and keys with object read and write permissions.
 
 Personal accounts use [Account Preferences](/account/preferences). Organization repositories are configured by an active organization owner (`role: admin`) at `/organizations/{login}/preferences`. Ordinary members and outside collaborators can see readiness status but cannot read or save organization Cache S3 settings.
 
@@ -18,7 +14,7 @@ Do not put Cache access keys in a workflow, repository secret, issue, or chat me
 
 Official `actions/cache` stores objects in GitHub Cache Service. Sandbox runners do not receive that credential, so GitHub cache does not work here. Do not re-enable the built-in cache on `actions/setup-go`.
 
-`qiniu/actions-cache@v5` writes to the S3 bucket you save in the web UI:
+`qiniu/actions-cache@v5` writes to the active S3 bucket:
 
 - cache bytes go directly to S3; runnerd does not proxy them;
 - credentials are short-lived STS tokens minted by runnerd, not long-lived access keys;
@@ -27,11 +23,16 @@ Official `actions/cache` stores objects in GitHub Cache Service. Sandbox runners
 
 Keep the familiar `key` / `restore-keys` inputs, but change `uses` to `qiniu/actions-cache@v5`.
 
-## 1. Save Cache S3 in the web UI
+## 1. Check the Cache S3 source
 
-There is no global Cache S3 setting. Each account or organization fills in its own values. Personal accounts open [Account Preferences](/account/preferences). Organization repositories are configured by an active organization owner (`role: admin`) at `/organizations/{login}/preferences`.
+Look for the status at the top right of the **Cache S3** card in personal or organization Preferences.
 
-Select and save the Sandbox service region first, then fill in **Cache S3**:
+- **Using platform default** means no keys are required. Each GitHub App installation has its own cache path.
+- **Configured** means your own bucket is active. Removing it restores the platform default when the owner and region are eligible.
+- **Region mismatch** means the Sandbox maps to a different S3 region from the platform cache. You can configure your own bucket in the displayed region.
+- **Not configured** means no cache is available. Check the Sandbox service and region mapping, then configure a bucket or contact the administrator.
+
+Custom settings take priority. The form shows only your settings and never displays the platform bucket, prefix or keys.
 
 | Field | Who sets it | Notes |
 | --- | --- | --- |
@@ -41,7 +42,7 @@ Select and save the Sandbox service region first, then fill in **Cache S3**:
 | Access Key ID | User | An AK with object read and write permission on the bucket |
 | Secret Access Key | User | Matching SK. Stored encrypted; the page never shows it again |
 
-After save, the page only shows that Cache S3 is configured. Enter a new AK/SK to replace the saved values. If the page reports that the selected region has no S3 endpoint, ask the runnerd administrator to add `s3_region` and `s3_endpoint` under `sandbox.regions`.
+Saved keys are never displayed. Enter a new AK/SK to replace the saved values. If the page reports that the selected region has no S3 endpoint, ask the runnerd administrator to add `s3_region` and `s3_endpoint` under `sandbox.regions`.
 
 You can also use an IAM sub-account instead of the primary key. Create a user in [IAM Overview](https://portal.qiniu.com/iam/overview) and grant:
 
@@ -129,7 +130,7 @@ cache:
 
 Each region requires `id`, `label`, and `sandbox_api_url`. `s3_region` and `s3_endpoint` must be set together; only regions with both fields support Cache S3. The endpoint may be private to the Sandbox network, so runnerd validates configuration shape only and does not probe the bucket from the control plane.
 
-On every sandbox start, runnerd verifies Workflow Run context and injects scoped `RUNS_ON_S3_*` credentials. Each STS token lasts at most one hour. The paired `qiniu/actions-cache` update refreshes credentials automatically for long jobs, including post-job save; keep the Sandbox timeout at 24 hours when needed. Publish the Action update before deploying runnerd and update any pinned old Action commit. Static AWS credentials in custom scripts do not refresh automatically.
+At Sandbox startup, runnerd verifies the Workflow Run context. Before issuing or renewing credentials, it checks with GitHub that the original job is running on the expected Runner. The job-start hook injects scoped `RUNS_ON_S3_*` credentials only after verification. Each STS token lasts at most one hour. The paired `qiniu/actions-cache` update refreshes credentials automatically for long jobs, including post-job save; keep the Sandbox timeout at 24 hours when needed. Publish the Action update before deploying runnerd and update any pinned old Action commit. The hook leaves workflow `AWS_*` variables untouched. Use `RUNS_ON_S3_*` for cache credentials. Static credentials in custom scripts do not refresh automatically.
 
 Sandboxes must reach the HTTPS `/cache/credentials` endpoint on the runnerd site. Operators can override it with `cache.credentials_url`; by default it uses the OAuth redirect URL origin. No workflow secret is required. Stopping or retrying the job, or changing its cache configuration, disables further refresh. STS failures appear in Runner logs under the `cache_sts` stage.
 

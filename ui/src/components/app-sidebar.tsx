@@ -1,4 +1,4 @@
-import { BarChart3, Activity, ClipboardList, CloudCog, Github, ListTree, ScrollText, Settings2, Stethoscope, UsersRound } from "lucide-react"
+import { BarChart3, Activity, ClipboardList, CloudCog, Database, Github, ListTree, ScrollText, Settings2, Stethoscope, UsersRound } from "lucide-react"
 import { useTranslation } from "react-i18next"
 
 import { adminSectionPath, type AdminSection } from "@/admin-types"
@@ -25,6 +25,7 @@ export function AppSidebar({ section }: { section: AdminSection }) {
     { id: "runner_requests", label: t("sidebar.runnerRequests"), icon: ListTree },
     { id: "runner_specs", label: t("sidebar.runnerSpecs"), icon: Settings2 },
     { id: "sandbox_service", label: t("sidebar.sandboxService"), icon: CloudCog },
+    { id: "cache_service", label: t("user.cacheS3"), icon: Database },
     { id: "match", label: t("sidebar.matchTest"), icon: ClipboardList },
     { id: "audit", label: t("sidebar.audit"), icon: ScrollText },
     { id: "diagnostics", label: t("sidebar.diagnostics"), icon: Stethoscope },

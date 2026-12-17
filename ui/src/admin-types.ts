@@ -322,6 +322,7 @@ export type GitHubAppConfig = {
 
 export type UserPreferences = {
   cache: {
+    resolved_source?: "custom" | "installation" | "account" | "unavailable" | "admin_default" | "region_mismatch" | "none"
     configured: boolean
     region?: string
     bucket?: string
@@ -435,6 +436,7 @@ export const adminSections = [
   "runner_requests",
   "runner_specs",
   "sandbox_service",
+  "cache_service",
   "match",
   "audit",
   "diagnostics",
