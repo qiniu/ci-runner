@@ -1149,7 +1149,13 @@ func (c *Client) GetWorkflowJob(ctx context.Context, repositoryFullName string, 
 		return WorkflowJob{}, fmt.Errorf("read github workflow job response: %w", err)
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return WorkflowJob{}, fmt.Errorf("github workflow job: status %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+		return WorkflowJob{}, &apiError{
+			Operation:          "github workflow job",
+			StatusCode:         resp.StatusCode,
+			Body:               strings.TrimSpace(string(body)),
+			RetryAfter:         resp.Header.Get("Retry-After"),
+			RateLimitRemaining: resp.Header.Get("X-RateLimit-Remaining"),
+		}
 	}
 	var job WorkflowJob
 	if err := json.Unmarshal(body, &job); err != nil {

@@ -276,18 +276,22 @@ func TestCacheRefreshAtEndOf24HourGrantAndAfterCredentialExpiry(t *testing.T) {
 		t.Fatal("post-job credential was not cached")
 	}
 	// Force the locally cached STS to expire; the still-live grant must renew it.
-	s.cacheCredentials.mu.Lock()
-	for key, entry := range s.cacheCredentials.entries {
-		entry.retryAt = time.Now().Add(-time.Minute)
-		s.cacheCredentials.entries[key] = entry
-	}
-	s.cacheCredentials.mu.Unlock()
+	expireCacheRefreshEntry(s)
 	if w := requestCacheCredentials(s, token); w.Code != 200 {
 		t.Fatal(w.Body.String())
 	}
 	if calls.Load() != 2 {
 		t.Fatal("expired STS was reused")
 	}
+}
+
+func expireCacheRefreshEntry(s *Server) {
+	s.cacheCredentials.mu.Lock()
+	for key, entry := range s.cacheCredentials.entries {
+		entry.retryAt = time.Now().Add(-time.Minute)
+		s.cacheCredentials.entries[key] = entry
+	}
+	s.cacheCredentials.mu.Unlock()
 }
 
 func TestCacheRefreshEndpointConfiguration(t *testing.T) {
@@ -470,6 +474,82 @@ func TestCacheRefreshEquivalentCapabilityCannotBypassFailureBackoff(t *testing.T
 	}
 	if calls.Load() != 1 {
 		t.Fatalf("equivalent capability bypassed backoff: calls=%d", calls.Load())
+	}
+}
+
+func TestCacheRefreshAssignmentLookupBackoff(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		status  int
+		limited bool
+	}{
+		{"rate limited", 429, false},
+		{"secondary limit", 403, true},
+		{"unavailable", 503, false},
+		{"timeout", 408, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, token, st := cacheRefreshFixture(t)
+			var lookups, issued atomic.Int32
+			api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if lookups.Add(1) == 1 {
+					if tc.limited {
+						w.Header().Set("Retry-After", "30")
+					}
+					http.Error(w, "private-upstream-detail", tc.status)
+					return
+				}
+				fmt.Fprint(w, `{"id":700,"status":"in_progress","runner_name":"e2b-refresh"}`)
+			}))
+			t.Cleanup(api.Close)
+			s.gh = newTestServerWithoutLoops(t, s.store, api.URL, &fakeSandbox{}, 1).gh
+			s.cacheSTS = successfulCacheTransport(t, &issued, nil)
+			for range 5 {
+				w := requestCacheCredentials(s, token)
+				if w.Code != 503 || w.Header().Get("Retry-After") != "30" || strings.Contains(w.Body.String(), "private-upstream-detail") {
+					t.Fatalf("expected redacted retryable error, status=%d", w.Code)
+				}
+			}
+			if lookups.Load() != 1 || issued.Load() != 0 {
+				t.Fatalf("during backoff: lookups=%d issued=%d", lookups.Load(), issued.Load())
+			}
+			events, _, err := s.store.ListRunnerEvents(st.ID, 0, 20)
+			if err != nil || len(events) != 1 || !strings.Contains(events[0].Message, "GitHub job assignment lookup unavailable") || strings.Contains(events[0].Message, "private-upstream-detail") {
+				t.Fatal("expected one redacted assignment lookup diagnostic")
+			}
+			expireCacheRefreshEntry(s)
+			if w := requestCacheCredentials(s, token); w.Code != 200 || lookups.Load() != 2 || issued.Load() != 1 {
+				t.Fatalf("after backoff: status=%d lookups=%d issued=%d", w.Code, lookups.Load(), issued.Load())
+			}
+		})
+	}
+}
+
+func TestCacheRefreshAssignmentDenialAndRevocation(t *testing.T) {
+	s, token, st := cacheRefreshFixture(t)
+	var lookups, issued atomic.Int32
+	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if lookups.Add(1) == 1 {
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	t.Cleanup(api.Close)
+	s.gh = newTestServerWithoutLoops(t, s.store, api.URL, &fakeSandbox{}, 1).gh
+	s.cacheSTS = successfulCacheTransport(t, &issued, nil)
+	if w := requestCacheCredentials(s, token); w.Code != 403 || w.Header().Get("Retry-After") != "" {
+		t.Fatal("ordinary GitHub denial must not be retryable")
+	}
+	if w := requestCacheCredentials(s, token); w.Code != 503 {
+		t.Fatal(w.Code)
+	}
+	st.AssignedJobID = 999
+	if err := s.store.WriteState(st); err != nil {
+		t.Fatal(err)
+	}
+	if w := requestCacheCredentials(s, token); w.Code != 403 || lookups.Load() != 2 || issued.Load() != 0 {
+		t.Fatal("backoff masked revoked grant or issued credentials")
 	}
 }
 

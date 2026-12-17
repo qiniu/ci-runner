@@ -12,6 +12,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/qiniu/ci-runner/internal/github"
 	"github.com/qiniu/ci-runner/internal/state"
 	"golang.org/x/sync/singleflight"
 )
@@ -41,7 +42,7 @@ type cachedCacheCredentials struct {
 	retainUntil time.Time
 }
 
-// This bounded cache only coalesces STS calls. Authorization always reads the
+// This bounded cache coalesces assignment lookups and STS calls. Authorization always reads the
 // database; another server can service a valid capability without this cache.
 type cacheCredentialsCache struct {
 	mu      sync.Mutex
@@ -186,6 +187,51 @@ func (s *Server) validateCacheGrant(ctx context.Context, grant cacheRefreshGrant
 	return storage, nil
 }
 
+var errCacheAssignmentUnavailable = errors.New("GitHub job assignment lookup unavailable")
+
+func (s *Server) issueAssignedCacheCredentials(ctx context.Context, grant cacheRefreshGrant, storage *cacheS3) (CacheSTSCredentials, error) {
+	// Registration does not guarantee which job an ephemeral runner picks up.
+	// Never trust the caller or a delayed webhook as evidence of assignment.
+	if s.gh == nil {
+		return CacheSTSCredentials{}, state.ErrConflict
+	}
+	for attempt := 0; ; attempt++ {
+		job, lookupErr := s.gh.GetWorkflowJob(ctx, grant.Repository, grant.JobID)
+		if lookupErr != nil {
+			status, known := github.ErrorStatus(lookupErr)
+			if !known || status >= 500 || status == http.StatusRequestTimeout || status == http.StatusTooManyRequests || github.IsRateLimitError(lookupErr) {
+				// Do not retain GitHub response bodies in the shared cache.
+				return CacheSTSCredentials{}, errCacheAssignmentUnavailable
+			}
+			return CacheSTSCredentials{}, state.ErrConflict
+		}
+		if job.ID != grant.JobID {
+			return CacheSTSCredentials{}, state.ErrConflict
+		}
+		if job.Status == "in_progress" && job.RunnerName == grant.RunnerName {
+			break
+		}
+		if attempt >= 3 || (job.Status != "queued" && job.Status != "in_progress") || job.RunnerName != "" {
+			return CacheSTSCredentials{}, state.ErrConflict
+		}
+		select {
+		case <-ctx.Done():
+			return CacheSTSCredentials{}, errCacheAssignmentUnavailable
+		case <-time.After(500 * time.Millisecond):
+		}
+	}
+	if _, err := s.validateCacheGrant(ctx, grant); err != nil {
+		return CacheSTSCredentials{}, state.ErrConflict
+	}
+	// Refresh lifetime is independent of job lifetime, including the final
+	// post-job save. The grant controls issuance, not revocation of STS
+	// credentials already issued.
+	duration := cacheSTSDurationSeconds(s.cfg.SandboxTimeout)
+	return generateCacheSTS(ctx, cacheSTSCredentialConfig{
+		Bucket: storage.bucket, AccessKeyID: storage.accessKeyID, SecretAccessKey: storage.secretKey,
+	}, grant.BasePrefix, grant.WriteScope, grant.ReadScopes, s.cfg.CacheSTSEndpoint, duration, s.cacheSTS)
+}
+
 func (s *Server) handleCacheCredentials(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("Pragma", "no-cache")
@@ -229,38 +275,10 @@ func (s *Server) handleCacheCredentials(w http.ResponseWriter, r *http.Request) 
 		// Provider work remains bounded even if every caller disconnects.
 		ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 10*time.Second)
 		defer cancel()
-		// Registration does not guarantee which job an ephemeral runner picks up.
-		// Never trust the caller or a delayed webhook as evidence of assignment.
-		if s.gh == nil {
-			return nil, state.ErrConflict
+		credentials, err := s.issueAssignedCacheCredentials(ctx, grant, storage)
+		if errors.Is(err, state.ErrConflict) {
+			return nil, err
 		}
-		for attempt := 0; ; attempt++ {
-			job, lookupErr := s.gh.GetWorkflowJob(ctx, grant.Repository, grant.JobID)
-			if lookupErr != nil || job.ID != grant.JobID {
-				return nil, state.ErrConflict
-			}
-			if job.Status == "in_progress" && job.RunnerName == grant.RunnerName {
-				break
-			}
-			if attempt >= 3 || (job.Status != "queued" && job.Status != "in_progress") || job.RunnerName != "" {
-				return nil, state.ErrConflict
-			}
-			select {
-			case <-ctx.Done():
-				return nil, state.ErrConflict
-			case <-time.After(500 * time.Millisecond):
-			}
-		}
-		if _, err := s.validateCacheGrant(ctx, grant); err != nil {
-			return nil, state.ErrConflict
-		}
-		// Refresh lifetime is independent of job lifetime, including the final
-		// post-job save. The grant controls issuance, not revocation of STS
-		// credentials already issued.
-		duration := cacheSTSDurationSeconds(s.cfg.SandboxTimeout)
-		credentials, err := generateCacheSTS(ctx, cacheSTSCredentialConfig{
-			Bucket: storage.bucket, AccessKeyID: storage.accessKeyID, SecretAccessKey: storage.secretKey,
-		}, grant.BasePrefix, grant.WriteScope, grant.ReadScopes, s.cfg.CacheSTSEndpoint, duration, s.cacheSTS)
 		entry := cachedCacheCredentials{credentials: credentials, err: err, retryAt: cacheCredentialsRetryAt(credentials.Expiration), retainUntil: time.Unix(grant.ExpiresAt, 0)}
 		if err != nil {
 			entry.retryAt = time.Now().Add(30 * time.Second)

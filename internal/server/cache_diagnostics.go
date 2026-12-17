@@ -12,6 +12,9 @@ import (
 // Only locally owned categories and numeric HTTP/duration evidence enter the
 // ordinary-user timeline. In particular, never copy an upstream error body.
 func cacheFailureReason(err error) string {
+	if errors.Is(err, errCacheAssignmentUnavailable) {
+		return errCacheAssignmentUnavailable.Error()
+	}
 	var stsErr *cacheSTSError
 	if errors.As(err, &stsErr) {
 		return stsErr.Error()
