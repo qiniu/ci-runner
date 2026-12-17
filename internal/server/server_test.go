@@ -3001,7 +3001,6 @@ func TestOrganizationPreferencesRedactConfigurationForNonOwner(t *testing.T) {
 		t.Fatal(err)
 	}
 	checkReadiness("unavailable")
-
 }
 
 func TestPersonalSandboxManagementPrefersStableGitHubAccountID(t *testing.T) {

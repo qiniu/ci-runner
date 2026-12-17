@@ -398,7 +398,6 @@ func TestCacheSTSLifecycleRetainsInitialFailureAndInjectsRefresh(t *testing.T) {
 			if found != fail {
 				t.Fatalf("initial failure retained=%v want=%v", found, fail)
 			}
-
 		})
 	}
 }

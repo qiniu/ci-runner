@@ -125,8 +125,10 @@ func normalizeAccountScopeType(scopeType string) string {
 }
 
 // One encrypted snapshot binds the audience and region to the credential pair.
-const CacheDefaultScope = "admin_cache"
-const CacheDefaultKey = "s3"
+const (
+	CacheDefaultScope = "admin_cache"
+	CacheDefaultKey   = "s3"
+)
 
 func (s *DBStore) CompareAndSwapCacheDefault(previous, next string) error {
 	db, err := s.dbOrEnsure()
