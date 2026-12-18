@@ -874,3 +874,118 @@ func TestCacheSiblingBootstrapBudget(t *testing.T) {
 		t.Fatal("expected one STS call for the verified sibling")
 	}
 }
+
+// Hold back the in_progress webhook until after the former three-second cutoff.
+type lateCacheAssignmentStore struct {
+	state.Store
+	visibleAt time.Time
+}
+
+func (s *lateCacheAssignmentStore) ReadState(id string) (state.RunnerState, error) {
+	st, err := s.Store.ReadState(id)
+	if id == "refresh" && time.Now().Before(s.visibleAt) {
+		st.AssignedJobID = 0
+	}
+	return st, err
+}
+
+func TestCacheSiblingLateConfirmation(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		original     bool
+		installation int64
+		want         int
+	}{
+		{"original", true, 17, 200},
+		{"sibling", false, 17, 200},
+		{"foreign installation", false, 18, 403},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			var issued, original, sibling atomic.Int32
+			s, token, st := crossCacheFixture(t, "owner/repo", tc.installation, 42, 1, func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/repos/owner/repo/actions/jobs/700" {
+					n := original.Add(1)
+					if !tc.original {
+						fmt.Fprint(w, `{"id":700,"status":"in_progress","runner_name":"other"}`)
+						return
+					}
+					if n <= 4 {
+						fmt.Fprint(w, `{"id":700,"status":"queued"}`)
+						return
+					}
+					fmt.Fprint(w, `{"id":700,"status":"in_progress","runner_name":"e2b-refresh"}`)
+					return
+				}
+				sibling.Add(1)
+				fmt.Fprint(w, assignedCacheJob)
+			})
+			if tc.original {
+				st.AssignedJobID = 700
+				if err := s.store.WriteState(st); err != nil {
+					t.Fatal(err)
+				}
+			}
+			s.store = &lateCacheAssignmentStore{Store: s.store, visibleAt: time.Now().Add(3600 * time.Millisecond)}
+			s.cacheSTS = successfulCacheTransport(t, &issued, nil)
+			r := httptest.NewRequest(http.MethodPost, cacheCredentialsPath, nil)
+			r.Header.Set("Authorization", "Bearer "+token)
+			r.Header.Set("X-Runnerd-Cache-Bootstrap", "1")
+			w := httptest.NewRecorder()
+			s.ServeHTTP(w, r)
+			if w.Code != tc.want {
+				t.Fatalf("status=%d want=%d", w.Code, tc.want)
+			}
+			if tc.want == 403 && (issued.Load() != 0 || sibling.Load() != 0) {
+				t.Fatal("foreign job reached provider")
+			}
+			if tc.want == 200 && issued.Load() != 1 {
+				t.Fatal("expected one issuance")
+			}
+			if !tc.original && original.Load() != 1 {
+				t.Fatal("repolled a job running elsewhere")
+			}
+		})
+	}
+}
+
+func TestCacheSiblingWaitStopsAtDeadlineOrRevocation(t *testing.T) {
+	for _, stop := range []bool{false, true} {
+		t.Run(fmt.Sprintf("stop=%t", stop), func(t *testing.T) {
+			var calls, lookups atomic.Int32
+			s, token, st := cacheRefreshFixture(t)
+			api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				lookups.Add(1)
+				if stop {
+					st.ManualStopRequested = true
+					if err := s.store.WriteState(st); err != nil {
+						t.Error(err)
+					}
+				}
+				fmt.Fprint(w, `{"id":700,"status":"in_progress","runner_name":"other"}`)
+			}))
+			t.Cleanup(api.Close)
+			s.gh = newTestServerWithoutLoops(t, s.store, api.URL, &fakeSandbox{}, 1).gh
+			s.cacheSTS = successfulCacheTransport(t, &calls, nil)
+			plaintext, err := decryptSecret(token, s.cacheRefreshKey())
+			if err != nil {
+				t.Fatal(err)
+			}
+			var grant cacheRefreshGrant
+			if err := json.Unmarshal([]byte(plaintext), &grant); err != nil {
+				t.Fatal(err)
+			}
+			deadline := time.Now().Add(750 * time.Millisecond)
+			assignment, creds, err := s.resolveCacheCredentials(t.Context(), grant, plaintext, deadline)
+			if err != state.ErrConflict || assignment != nil || creds.SessionToken != "" || calls.Load() != 0 || lookups.Load() != 1 {
+				t.Fatal("issued or retried without confirmed assignment")
+			}
+			if stop && time.Now().After(deadline) {
+				t.Fatal("waited through revocation")
+			}
+			if !stop && time.Now().Before(deadline) {
+				t.Fatal("gave up before deadline")
+			}
+		})
+	}
+}

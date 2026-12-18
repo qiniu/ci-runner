@@ -161,6 +161,9 @@ const cacheBootstrapTimeout = 20 * time.Second
 var (
 	errCacheAttemptStarting = errors.New("cache attempt starting")
 	errCacheSiblingPending  = errors.New("assigned job record pending")
+	// Neither condition authorizes issuance. Refresh callers still fail closed.
+	errCacheJobPending        = fmt.Errorf("GitHub assignment pending: %w", state.ErrConflict)
+	errCacheOriginalElsewhere = fmt.Errorf("original job assigned elsewhere: %w", state.ErrConflict)
 )
 
 type cacheAssignment struct {
@@ -257,8 +260,14 @@ func (s *Server) issueAssignedCacheCredentials(ctx context.Context, grant cacheR
 		if job.Status == "in_progress" && job.RunnerName == grant.RunnerName {
 			break
 		}
-		if attempt >= 3 || (job.Status != "queued" && job.Status != "in_progress") || job.RunnerName != "" {
+		if job.ID == grant.JobID && ((job.Status == "in_progress" && job.RunnerName != "") || job.Status == "completed") {
+			return CacheSTSCredentials{}, errCacheOriginalElsewhere
+		}
+		if (job.Status != "queued" && job.Status != "in_progress") || (job.RunnerName != "" && job.RunnerName != grant.RunnerName) {
 			return CacheSTSCredentials{}, state.ErrConflict
+		}
+		if attempt >= 3 {
+			return CacheSTSCredentials{}, errCacheJobPending
 		}
 		select {
 		case <-ctx.Done():
@@ -334,7 +343,8 @@ func (s *Server) resolveCacheCredentials(ctx context.Context, grant cacheRefresh
 	}
 	var assignment *cacheAssignment
 	var err error
-	for requireSibling := false; ; requireSibling = true {
+	requireSibling := false
+	for retry := 0; ; retry++ {
 		if bootstrap {
 			assignment, err = s.waitForCacheAssignment(ctx, grant, requireSibling)
 		} else {
@@ -344,8 +354,21 @@ func (s *Server) resolveCacheCredentials(ctx context.Context, grant cacheRefresh
 			return nil, CacheSTSCredentials{}, state.ErrConflict
 		}
 		result, err := s.cachedAssignmentCredentials(ctx, grant, assignment, plaintext, deadline)
-		if bootstrap && !requireSibling && errors.Is(err, state.ErrConflict) && assignment.jobID == grant.JobID {
+		if bootstrap && errors.Is(err, errCacheOriginalElsewhere) {
+			// A different runner owns the original. Wait for local evidence
+			// of the actual job before making another GitHub request.
+			requireSibling = true
 			continue
+		}
+		if bootstrap && errors.Is(err, errCacheJobPending) {
+			// A queued job can still land here. Re-read the assignment and
+			// policy between bounded lookup batches, even for the original ID.
+			select {
+			case <-ctx.Done():
+				return nil, CacheSTSCredentials{}, state.ErrConflict
+			case <-time.After(time.Duration(min(retry+1, 3)) * time.Second):
+				continue
+			}
 		}
 		// Never return credentials after an intervening reassignment, stop, retry or config edit.
 		if errors.Is(err, state.ErrConflict) || !s.cacheAssignmentCurrent(ctx, grant, assignment.jobID) {
@@ -363,15 +386,15 @@ func (s *Server) resolveCacheCredentials(ctx context.Context, grant cacheRefresh
 func (s *Server) waitForCacheAssignment(ctx context.Context, grant cacheRefreshGrant, requireSibling bool) (*cacheAssignment, error) {
 	for i := 0; ; i++ {
 		assignment, err := s.validateCacheGrant(ctx, grant, requireSibling)
-		starting := i < 8 && errors.Is(err, errCacheAttemptStarting)
-		pending := i < 12 && errors.Is(err, errCacheSiblingPending)
+		starting := errors.Is(err, errCacheAttemptStarting)
+		pending := errors.Is(err, errCacheSiblingPending)
 		if !starting && !pending {
 			return assignment, err
 		}
 		select {
 		case <-ctx.Done():
 			return nil, ctx.Err()
-		case <-time.After(250 * time.Millisecond):
+		case <-time.After(time.Duration(min(i+1, 4)) * 250 * time.Millisecond):
 		}
 	}
 }
