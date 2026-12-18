@@ -28,7 +28,7 @@ Let eligible personal forks use an organization's Sandbox service without sharin
 
 ## Configure cache
 
-Save Cache S3 in Preferences, then use `qiniu/actions-cache@v5` in the workflow.
+Check the Cache S3 source in Preferences, then use `qiniu/actions-cache@v5` in the workflow.
 
 [Configure and use Cache S3](/docs/guides/cache)
 

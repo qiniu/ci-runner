@@ -50,12 +50,13 @@ type accountSandboxAPIKeyPreference struct {
 }
 
 type accountCachePreference struct {
-	Configured bool   `json:"configured"`
-	Region     string `json:"region,omitempty"`
-	Bucket     string `json:"bucket,omitempty"`
-	Prefix     string `json:"prefix,omitempty"`
-	Endpoint   string `json:"endpoint,omitempty"`
-	UpdatedAt  string `json:"updated_at,omitempty"`
+	ResolvedSource string `json:"resolved_source,omitempty"`
+	Configured     bool   `json:"configured"`
+	Region         string `json:"region,omitempty"`
+	Bucket         string `json:"bucket,omitempty"`
+	Prefix         string `json:"prefix,omitempty"`
+	Endpoint       string `json:"endpoint,omitempty"`
+	UpdatedAt      string `json:"updated_at,omitempty"`
 }
 
 type accountCacheServicePreferenceValue struct {
@@ -390,8 +391,27 @@ func (s *Server) handleUserPreferences(w http.ResponseWriter, r *http.Request) {
 		s.writeUserRepositoryAuthorizationError(w, err)
 		return
 	}
+	if r.URL.Query().Get("view") == "readiness" {
+		response, apiURL, err := s.fillSandboxResolvedSource(r.Context(), accountPreferencesResponse{}, scope)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "cannot resolve Sandbox readiness")
+			return
+		}
+		// Cache is optional. Never expose the editable preference or let a
+		// cache resolution error change the Sandbox readiness result.
+		cache, err := s.resolveCachePreference(r.Context(), scope, apiURL)
+		if err != nil {
+			cache.ResolvedSource = "unavailable"
+		}
+		w.Header().Set("Cache-Control", "no-store")
+		writeJSON(w, http.StatusOK, map[string]any{
+			"sandbox": map[string]any{"manageable": manageable, "resolved_source": response.Sandbox.ResolvedSource},
+			"cache":   map[string]string{"resolved_source": cache.ResolvedSource},
+		})
+		return
+	}
 	if !manageable {
-		response, err := s.accountReadinessResponse(scope)
+		response, err := s.accountReadinessResponse(r.Context(), scope)
 		if err != nil {
 			writeError(w, http.StatusInternalServerError, err.Error())
 			return
@@ -399,7 +419,7 @@ func (s *Server) handleUserPreferences(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, response)
 		return
 	}
-	response, err := s.accountPreferencesResponse(scope, account.ID)
+	response, err := s.accountPreferencesResponse(r.Context(), scope, account.ID)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
@@ -437,15 +457,20 @@ func (s *Server) handleUserSaveCacheConfig(w http.ResponseWriter, r *http.Reques
 	// or reading only the scope's local preference (which may be empty when the
 	// service comes from inheritance or the admin default).
 	_, sandboxSnapshot, sandboxErr := s.sandboxServiceForScopeWithDefaultContext(r.Context(), scope)
-	if sandboxErr != nil {
-		if errors.Is(sandboxErr, errSandboxServiceNotConfigured) {
-			writeError(w, http.StatusBadRequest, "configure a Sandbox service before configuring Cache S3")
-			return
-		}
-		writeError(w, http.StatusInternalServerError, sandboxErr.Error())
+	if sandboxErr != nil && !errors.Is(sandboxErr, errSandboxServiceNotConfigured) {
+		writeError(w, http.StatusInternalServerError, "cannot resolve Sandbox configuration")
 		return
 	}
-	region, endpoint, ok := s.cacheS3SettingsForSandboxAPIURL(sandboxSnapshot.APIURL)
+	_, apiURL, err := s.cachePreferenceLocation(scope, sandboxSnapshot.APIURL)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "cannot resolve Sandbox configuration")
+		return
+	}
+	if apiURL == "" {
+		writeError(w, http.StatusBadRequest, "configure a Sandbox service before configuring Cache S3")
+		return
+	}
+	region, endpoint, ok := s.cacheS3SettingsForSandboxAPIURL(apiURL)
 	if !ok || region == "" || endpoint == "" {
 		writeError(w, http.StatusBadRequest, "selected Sandbox service region has no cache S3 mapping")
 		return
@@ -522,13 +547,12 @@ func (s *Server) handleUserSaveCacheConfig(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	s.recordAudit("github:"+session.Subject, "cache.configure", scope.Type, strconv.FormatInt(scope.ID, 10), map[string]any{"region": region, "bucket": value.Bucket, "endpoint": endpoint})
-	response, err := s.accountPreferencesResponse(scope, account.ID)
+	response, err := s.accountPreferencesResponse(r.Context(), scope, account.ID)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
 	response.Sandbox.Manageable = true
-	response.Cache.Configured = true
 	writeJSON(w, http.StatusOK, response)
 }
 
@@ -566,7 +590,7 @@ func (s *Server) handleUserDeleteCacheConfig(w http.ResponseWriter, r *http.Requ
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	response, err := s.accountPreferencesResponse(scope, account.ID)
+	response, err := s.accountPreferencesResponse(r.Context(), scope, account.ID)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
@@ -699,7 +723,7 @@ func (s *Server) handleUserSaveSandboxConfig(w http.ResponseWriter, r *http.Requ
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	response, err := s.accountPreferencesResponse(scope, account.ID)
+	response, err := s.accountPreferencesResponse(r.Context(), scope, account.ID)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
@@ -741,7 +765,7 @@ func (s *Server) handleUserDeleteSandboxAPIKey(w http.ResponseWriter, r *http.Re
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	response, err := s.accountPreferencesResponse(scope, account.ID)
+	response, err := s.accountPreferencesResponse(r.Context(), scope, account.ID)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
@@ -750,18 +774,23 @@ func (s *Server) handleUserDeleteSandboxAPIKey(w http.ResponseWriter, r *http.Re
 	writeJSON(w, http.StatusOK, response)
 }
 
-func (s *Server) accountPreferencesResponse(scope accountPreferenceScope, viewerAccountID int64) (accountPreferencesResponse, error) {
+func (s *Server) accountPreferencesResponse(ctx context.Context, scope accountPreferenceScope, viewerAccountID int64) (accountPreferencesResponse, error) {
 	response, err := s.accountPreferencesResponseBase(scope, viewerAccountID)
 	if err != nil {
 		return accountPreferencesResponse{}, err
 	}
-	return s.fillCachePreferenceResponse(response, scope)
+	response, apiURL, err := s.fillSandboxResolvedSource(ctx, response, scope)
+	if err != nil {
+		return accountPreferencesResponse{}, err
+	}
+	return s.fillCachePreferenceResponse(ctx, response, scope, apiURL)
 }
 
-func (s *Server) accountReadinessResponse(scope accountPreferenceScope) (accountPreferencesResponse, error) {
+func (s *Server) accountReadinessResponse(ctx context.Context, scope accountPreferenceScope) (accountPreferencesResponse, error) {
 	response := accountPreferencesResponse{}
 	response.Sandbox.Mode = sandboxPreferenceModeCustom
-	return s.fillSandboxResolvedSource(response, scope)
+	response, _, err := s.fillSandboxResolvedSource(ctx, response, scope)
+	return response, err
 }
 
 func (s *Server) accountPreferencesResponseBase(scope accountPreferenceScope, viewerAccountID int64) (accountPreferencesResponse, error) {
@@ -772,7 +801,7 @@ func (s *Server) accountPreferencesResponseBase(scope accountPreferenceScope, vi
 			return accountPreferencesResponse{}, err
 		}
 		response.Sandbox.Mode = sandboxPreferenceModeCustom
-		return s.fillSandboxResolvedSource(response, scope)
+		return response, nil
 	} else {
 		var value accountSandboxServicePreferenceValue
 		if err := json.Unmarshal([]byte(preference.ValueJSON), &value); err != nil {
@@ -795,13 +824,13 @@ func (s *Server) accountPreferencesResponseBase(scope accountPreferenceScope, vi
 			}
 			response.Sandbox.SourceAvailable = available
 			if !available {
-				return s.fillSandboxResolvedSource(response, scope)
+				return response, nil
 			}
 			response, err = s.fillSandboxResponseFromScope(response, accountPreferenceScope{Type: state.AccountScopeTypeAccount, ID: value.SourceAccountID})
 			if err != nil {
 				return accountPreferencesResponse{}, err
 			}
-			return s.fillSandboxResolvedSource(response, scope)
+			return response, nil
 		}
 		response.Sandbox.APIURL = value.APIURL
 	}
@@ -809,63 +838,160 @@ func (s *Server) accountPreferencesResponseBase(scope accountPreferenceScope, vi
 	if err != nil {
 		return accountPreferencesResponse{}, err
 	}
-	return s.fillSandboxResolvedSource(response, scope)
-}
-
-func (s *Server) fillCachePreferenceResponse(response accountPreferencesResponse, scope accountPreferenceScope) (accountPreferencesResponse, error) {
-	// Always expose the effective operator-owned mapping, even before a cache
-	// preference exists. This lets the UI configure Cache S3 when Sandbox is
-	// supplied by inheritance or the admin default.
-	region, endpoint := "", ""
-	if _, snapshot, snapshotErr := s.sandboxServiceForScopeWithDefault(scope); snapshotErr == nil {
-		region, endpoint, _ = s.cacheS3SettingsForSandboxAPIURL(snapshot.APIURL)
-	}
-
-	preference, err := s.store.GetAccountPreference(scope.Type, scope.ID, accountPreferenceNamespaceCache, accountPreferenceKeyCacheS3)
-	if err != nil {
-		if errors.Is(err, state.ErrNotFound) {
-			response.Cache.Region = region
-			response.Cache.Endpoint = endpoint
-			return response, nil
-		}
-		return accountPreferencesResponse{}, err
-	}
-	var value accountCacheServicePreferenceValue
-	if err := json.Unmarshal([]byte(preference.ValueJSON), &value); err != nil {
-		return accountPreferencesResponse{}, err
-	}
-	accessKey, accessErr := s.store.GetAccountSecret(scope.Type, scope.ID, state.AccountSecretTypeCacheAccessKeyID)
-	_, secretErr := s.store.GetAccountSecret(scope.Type, scope.ID, state.AccountSecretTypeCacheSecretAccessKey)
-	if errors.Is(accessErr, state.ErrNotFound) || errors.Is(secretErr, state.ErrNotFound) {
-		response.Cache.Region = region
-		response.Cache.Endpoint = endpoint
-		return response, nil
-	}
-	if accessErr != nil {
-		return accountPreferencesResponse{}, accessErr
-	}
-	if secretErr != nil {
-		return accountPreferencesResponse{}, secretErr
-	}
-	response.Cache = accountCachePreference{
-		Configured: true,
-		Region:     region,
-		Bucket:     value.Bucket,
-		Prefix:     value.Prefix,
-		Endpoint:   endpoint,
-		UpdatedAt:  accessKey.UpdatedAt.Format(time.RFC3339),
-	}
 	return response, nil
 }
 
-func (s *Server) fillSandboxResolvedSource(response accountPreferencesResponse, scope accountPreferenceScope) (accountPreferencesResponse, error) {
-	_, snapshot, err := s.sandboxServiceForScopeWithDefault(scope)
+// A personal installation can have legacy overrides independent of the
+// account form. Resolve them without copying their editable fields.
+func (s *Server) cachePreferenceRuntimeScope(scope accountPreferenceScope) (accountPreferenceScope, error) {
+	if scope.Type != state.AccountScopeTypeAccount {
+		return scope, nil
+	}
+	installations, err := s.store.ListGitHubInstallations(scope.ID)
+	if err != nil {
+		return scope, err
+	}
+	for _, inst := range installations {
+		if !strings.EqualFold(inst.AccountType, "user") || inst.GitHubAccountID <= 0 {
+			continue
+		}
+		id, ok, err := s.store.AccountScopeForPersonalGitHubInstallation(inst.InstallationID)
+		if err != nil {
+			return scope, err
+		}
+		if ok && id == scope.ID {
+			return accountPreferenceScope{Type: state.AccountScopeTypeGitHubInstall, ID: inst.InstallationID}, nil
+		}
+	}
+	return scope, nil
+}
+
+// Use the same Sandbox location for the cache editor and save validation.
+// A personal installation may override the account Sandbox, or use it before
+// falling back to the platform default.
+func (s *Server) cachePreferenceLocation(scope accountPreferenceScope, apiURL string) (accountPreferenceScope, string, error) {
+	runtimeScope, err := s.cachePreferenceRuntimeScope(scope)
+	if err != nil {
+		return scope, "", err
+	}
+	if runtimeScope.Type != state.AccountScopeTypeGitHubInstall {
+		return runtimeScope, apiURL, nil
+	}
+	if runtimeScope == scope {
+		id, personal, err := s.store.AccountScopeForPersonalGitHubInstallation(scope.ID)
+		if err != nil || !personal {
+			return runtimeScope, apiURL, err
+		}
+		scope = accountPreferenceScope{Type: state.AccountScopeTypeAccount, ID: id}
+	}
+	for _, candidate := range []accountPreferenceScope{runtimeScope, scope} {
+		_, snapshot, err := s.sandboxServiceForScope(candidate)
+		if err == nil {
+			return runtimeScope, snapshot.APIURL, nil
+		}
+		if !errors.Is(err, errSandboxServiceNotConfigured) {
+			return scope, "", err
+		}
+	}
+	return runtimeScope, apiURL, nil
+}
+
+func (s *Server) fillCachePreferenceResponse(ctx context.Context, response accountPreferencesResponse, scope accountPreferenceScope, apiURL string) (accountPreferencesResponse, error) {
+	cache, err := s.savedCachePreference(scope)
+	if err != nil {
+		return accountPreferencesResponse{}, err
+	}
+	resolved, err := s.resolveCachePreference(ctx, scope, apiURL)
+	if err != nil {
+		return accountPreferencesResponse{}, err
+	}
+	cache.ResolvedSource, cache.Region, cache.Endpoint = resolved.ResolvedSource, resolved.Region, resolved.Endpoint
+	response.Cache = cache
+	return response, nil
+}
+
+func (s *Server) resolveCachePreference(ctx context.Context, scope accountPreferenceScope, apiURL string) (accountCachePreference, error) {
+	var cache accountCachePreference
+	cache.ResolvedSource = "none"
+	runtimeScope, apiURL, err := s.cachePreferenceLocation(scope, apiURL)
+	if err != nil {
+		return accountCachePreference{}, err
+	}
+	if apiURL == "" {
+		return cache, nil
+	}
+	// These fields describe the scope's Sandbox mapping for the custom form.
+	// Never copy any fields from the platform bucket or credentials.
+	region, endpoint, ok := s.cacheS3SettingsForSandboxAPIURL(apiURL)
+	if !ok || region == "" || endpoint == "" {
+		return cache, nil
+	}
+	cache.Region, cache.Endpoint = region, endpoint
+	var storage *cacheS3
+	if runtimeScope.Type == state.AccountScopeTypeGitHubInstall {
+		storage, err = s.cacheStorageForInstallation(ctx, runtimeScope.ID, apiURL)
+	} else {
+		storage, err = s.cacheStorageForScope(scope, apiURL)
+		if errors.Is(err, state.ErrCacheServiceNotConfigured) {
+			storage, err = s.adminCacheForScope(ctx, scope, apiURL)
+		}
+	}
+	switch {
+	case errors.Is(err, errCacheCustomUnreadable):
+		cache.ResolvedSource = "unavailable"
+	case err == nil && storage.scope == scope:
+		cache.ResolvedSource = "custom"
+	case err == nil && storage.scope.Type == state.AccountScopeTypeGitHubInstall:
+		cache.ResolvedSource = "installation"
+	case err == nil && storage.scope.Type == state.AccountScopeTypeAccount:
+		cache.ResolvedSource = "account"
+	case err == nil:
+		cache.ResolvedSource = "admin_default"
+	case errors.Is(err, errCacheRegionMismatch):
+		cache.ResolvedSource = "region_mismatch"
+	case !errors.Is(err, state.ErrCacheServiceNotConfigured):
+		return accountCachePreference{}, errors.New("cannot resolve cache configuration")
+	}
+	return cache, nil
+}
+
+func (s *Server) savedCachePreference(scope accountPreferenceScope) (accountCachePreference, error) {
+	preference, err := s.store.GetAccountPreference(scope.Type, scope.ID, accountPreferenceNamespaceCache, accountPreferenceKeyCacheS3)
+	if errors.Is(err, state.ErrNotFound) {
+		return accountCachePreference{}, nil
+	}
+	if err != nil {
+		return accountCachePreference{}, err
+	}
+	var value accountCacheServicePreferenceValue
+	if err := json.Unmarshal([]byte(preference.ValueJSON), &value); err != nil {
+		return accountCachePreference{}, err
+	}
+	cache := accountCachePreference{Bucket: value.Bucket, Prefix: value.Prefix}
+	for _, key := range []string{state.AccountSecretTypeCacheAccessKeyID, state.AccountSecretTypeCacheSecretAccessKey} {
+		secret, err := s.store.GetAccountSecret(scope.Type, scope.ID, key)
+		if errors.Is(err, state.ErrNotFound) {
+			return accountCachePreference{}, nil
+		}
+		if err != nil {
+			return accountCachePreference{}, err
+		}
+		if key == state.AccountSecretTypeCacheAccessKeyID {
+			cache.UpdatedAt = secret.UpdatedAt.Format(time.RFC3339)
+		}
+	}
+	cache.Configured = true
+	return cache, nil
+}
+
+func (s *Server) fillSandboxResolvedSource(ctx context.Context, response accountPreferencesResponse, scope accountPreferenceScope) (accountPreferencesResponse, string, error) {
+	_, snapshot, err := s.sandboxServiceForScopeWithDefaultContext(ctx, scope)
 	if err != nil {
 		if errors.Is(err, errSandboxServiceNotConfigured) {
 			response.Sandbox.ResolvedSource = "none"
-			return response, nil
+			return response, "", nil
 		}
-		return accountPreferencesResponse{}, err
+		return accountPreferencesResponse{}, "", err
 	}
 	switch snapshot.Source {
 	case sandboxConfigSourceInheritedAccount:
@@ -875,7 +1001,7 @@ func (s *Server) fillSandboxResolvedSource(response accountPreferencesResponse, 
 	default:
 		response.Sandbox.ResolvedSource = "custom"
 	}
-	return response, nil
+	return response, snapshot.APIURL, nil
 }
 
 func (s *Server) inheritedSandboxSourceAccountID(scope accountPreferenceScope, currentAccountID int64, replace bool) (int64, error) {

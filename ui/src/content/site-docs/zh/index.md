@@ -28,7 +28,7 @@
 
 ## 配置缓存
 
-在 Preferences 中保存 Cache S3，然后在 workflow 中使用 `qiniu/actions-cache@v5`。
+在 Preferences 中确认 Cache S3 的配置来源，然后在 workflow 中使用 `qiniu/actions-cache@v5`。
 
 [配置并使用 Cache S3](/docs/guides/cache)
 

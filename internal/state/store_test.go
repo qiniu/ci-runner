@@ -2809,7 +2809,7 @@ func TestAccountScopeForPersonalGitHubInstallation(t *testing.T) {
 	if _, err := store.UpsertGitHubInstallation(GitHubInstallation{
 		AccountID:      account.ID,
 		InstallationID: 987,
-		AccountLogin:   "alice",
+		AccountLogin:   "renamed", AccountType: "User", GitHubAccountID: 100,
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -2821,6 +2821,20 @@ func TestAccountScopeForPersonalGitHubInstallation(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	for _, inst := range []GitHubInstallation{
+		{InstallationID: 988, AccountType: "User", GitHubAccountID: 101},
+		{InstallationID: 989, AccountType: "Organization", GitHubAccountID: 100},
+		{InstallationID: 990, AccountType: "User"},
+		{InstallationID: 991, GitHubAccountID: 100},
+	} {
+		inst.AccountID, inst.AccountLogin = account.ID, "alice"
+		if _, err := store.UpsertGitHubInstallation(inst); err != nil {
+			t.Fatal(err)
+		}
+		if id, ok, err := store.AccountScopeForPersonalGitHubInstallation(inst.InstallationID); err != nil || ok || id != 0 {
+			t.Fatalf("unexpected match for %+v: %d %v", inst, id, err)
+		}
+	}
 	accountID, ok, err := store.AccountScopeForPersonalGitHubInstallation(987)
 	if err != nil {
 		t.Fatal(err)

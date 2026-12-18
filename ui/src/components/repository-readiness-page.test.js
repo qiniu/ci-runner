@@ -255,3 +255,29 @@ describe("RepositoryReadinessPage", () => {
     expect(html).not.toContain("Loading repositories from GitHub")
   })
 })
+
+describe("repository Cache S3 status", () => {
+  for (const [source, label] of [
+    ["admin_default", "Platform default"], ["custom", "Custom"], ["none", "Not configured"],
+    ["region_mismatch", "Region mismatch"], ["unavailable", "Unavailable"],
+  ]) {
+    test(`shows ${source} independently of Sandbox readiness`, () => {
+      const html = renderPage({ preferences: {
+        sandbox: { resolved_source: "custom", manageable: true },
+        cache: { resolved_source: source, bucket: "private-bucket", endpoint: "private-endpoint" },
+      } })
+      expect(html).toContain(">Ready<")
+      expect(html).toContain(label)
+      expect(html).toContain("Cache settings")
+      expect(html).not.toContain("private-")
+    })
+  }
+
+  test("keeps cache read-only for members and hides stale sources when switching", () => {
+    const preferences = { sandbox: { resolved_source: "custom", manageable: false }, cache: { resolved_source: "admin_default" } }
+    const member = renderPage({ preferences })
+    expect(member).toContain("Platform default")
+    expect(member).not.toContain("Cache settings")
+    expect(renderPage({ preferences, preferencesLoading: true })).not.toContain("Platform default")
+  })
+})

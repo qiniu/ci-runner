@@ -5,6 +5,7 @@ import {
   Boxes,
   BookOpen,
   CalendarDays,
+  Database,
   Check,
   ExternalLink,
   Github,
@@ -688,7 +689,7 @@ function AccountsPage({
                   </TabsTrigger>
                 </TabsList>
 
-                <TabsContent value="preferences">
+                <TabsContent value="preferences" className="space-y-4">
                   <SandboxAPIKeyCard
                     preferences={userPreferences}
                     allowInheritance={Boolean(preferenceInstallationID)}
@@ -696,7 +697,7 @@ function AccountsPage({
                     onSave={(apiURL, apiKey, mode, replaceInheritedSource) => onSaveSandboxConfig(apiURL, apiKey, preferenceInstallationID, mode, replaceInheritedSource)}
                     onDelete={() => onDeleteSandboxAPIKey(preferenceInstallationID)}
                   />
-                  <CacheS3Card preferences={userPreferences} installationID={preferenceInstallationID} onSave={onSaveCacheConfig} onDelete={onDeleteCacheConfig} />
+                  <CacheS3Card key={preferenceInstallationID ?? "account"} preferences={userPreferences} installationID={preferenceInstallationID} onSave={onSaveCacheConfig} onDelete={onDeleteCacheConfig} />
                 </TabsContent>
                 <TabsContent value="runner-specs">
                   <UserRunnerSpecsSection
@@ -802,7 +803,7 @@ function CacheS3Card({
   onSave: (input: { bucket: string; prefix: string; access_key_id: string; secret_access_key: string }, installationID?: number) => Promise<void>
   onDelete: (installationID?: number) => Promise<void>
 }) {
-  const { t } = useTranslation()
+  const { t, i18n } = useTranslation()
   const s3Region = preferences?.cache?.region ?? ""
   const s3Endpoint = preferences?.cache?.endpoint ?? ""
 
@@ -822,7 +823,13 @@ function CacheS3Card({
     setSecretAccessKey("")
   }, [preferences?.cache?.bucket, preferences?.cache?.prefix, installationID])
 
-  const hasRegion = Boolean(s3Region)
+  const hasRegion = Boolean(s3Region && s3Endpoint)
+  const source = preferences?.cache?.resolved_source ?? (configured && hasRegion ? "custom" : "none")
+  const platform = source === "admin_default"
+  const mismatch = source === "region_mismatch"
+  const updatedAt = preferences?.cache?.updated_at
+  if (preferences?.sandbox?.manageable === false) return null
+
   const submit = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault()
     if (!hasRegion) {
@@ -848,8 +855,40 @@ function CacheS3Card({
   return (
     <Card className="rounded-lg">
       <form onSubmit={submit}>
-        <CardHeader className="gap-2 pb-3"><CardTitle className="text-base">{t("user.cacheS3")}</CardTitle><CardDescription>{t("user.cacheS3Description")}</CardDescription></CardHeader>
+        <CardHeader className="gap-3 pb-3">
+          <div className="flex flex-wrap items-start justify-between gap-3">
+            <div className="min-w-0">
+              <CardTitle className="flex items-center gap-2 text-base">
+                <Database className="h-4 w-4 shrink-0" />
+                <span>{t("user.cacheS3")}</span>
+              </CardTitle>
+              <CardDescription className="mt-1">{t("user.cacheS3Description")}</CardDescription>
+            </div>
+            {preferences && (
+              <Badge
+                variant={source === "custom" ? "success" : mismatch || source === "unavailable" ? "warning" : "outline"}
+                className={platform ? "border-primary/20 bg-primary/10 text-primary" : undefined}
+              >
+                {source === "installation" ? t("user.cacheS3Installation")
+                  : source === "account" ? t("user.cacheS3Account")
+                  : source === "unavailable" ? t("user.cacheS3Unavailable")
+                  : platform ? t("user.cacheS3Platform") : mismatch ? t("user.cacheS3Mismatch")
+                  : source === "custom" ? t("user.cacheS3Configured") : t("user.cacheS3None")}
+              </Badge>
+            )}
+          </div>
+        </CardHeader>
         <CardContent className="space-y-4">
+          {platform && (
+            <p className="rounded-md border border-primary/20 bg-primary/5 px-3 py-3 text-sm">
+              {t("user.cacheS3PlatformHint")}
+            </p>
+          )}
+          {mismatch && (
+            <p className="rounded-md border border-yellow-500/30 bg-yellow-500/10 px-3 py-3 text-sm">
+              {t("user.cacheS3MismatchHint")}
+            </p>
+          )}
           {hasRegion ? (
             <div className="rounded-md border bg-muted/40 px-3 py-2 text-sm text-muted-foreground">
               <span className="font-medium text-foreground">{t("user.cacheS3Region")}</span> {s3Region}{" "}
@@ -869,7 +908,9 @@ function CacheS3Card({
             <div className="grid gap-2"><Label htmlFor="cache-sk">{t("user.cacheS3SecretAccessKey")}</Label><Input id="cache-sk" type="password" value={secretAccessKey} onChange={(event) => setSecretAccessKey(event.target.value)} placeholder={configured ? t("user.cacheS3SecretAccessKeyPlaceholderNew") : t("user.cacheS3SecretAccessKeyPlaceholder")} disabled={saving || removing} /></div>
           </div>
           <div className="flex items-center gap-2"><Button type="submit" disabled={saving || removing || !hasRegion}>{saving ? t("user.cacheS3Validating") : configured ? t("user.cacheS3SaveChanges") : t("user.cacheS3Save")}</Button>{configured ? <Button type="button" variant="outline" disabled={saving || removing} onClick={async () => { setRemoving(true); setError(""); try { await onDelete(installationID) } catch (cause) { setError(cause instanceof Error ? cause.message : t("user.cacheS3RemoveFailed")) } finally { setRemoving(false) } }}>{t("user.cacheS3Remove")}</Button> : null}</div>
-          <div className="text-sm text-muted-foreground">{configured ? `${t("user.cacheS3Configured")}${preferences?.cache?.updated_at ? ` · ${formatTime(preferences.cache.updated_at)}` : ""}` : t("user.cacheS3NotConfigured")}</div>
+          {configured && updatedAt && (
+            <div className="text-sm text-muted-foreground">{t("user.updatedAt", { time: formatTime(updatedAt, i18n.resolvedLanguage) })}</div>
+          )}
           {error ? <div className="rounded-md border border-destructive/30 bg-destructive/10 px-3 py-2 text-sm text-destructive">{error}</div> : null}
         </CardContent>
       </form>

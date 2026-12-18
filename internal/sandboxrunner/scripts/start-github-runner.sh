@@ -61,7 +61,7 @@ if [ ! -x ./config.sh ]; then
   cp -a "$actions_runner_root"/. "$workdir"/
 fi
 
-runner_applications_manifest="$(printf '%%s' "%[17]s" | base64 -d)"
+runner_applications_manifest="$(printf '%%s' "%[9]s" | base64 -d)"
 if [ -n "$runner_applications_manifest" ]; then
   case "$(uname -m)" in
     x86_64) runner_architecture="x64" ;;
@@ -243,57 +243,12 @@ runner_labels="$(printf '%%s' "%[4]s" | base64 -d)"
 runner_group="$(printf '%%s' "%[5]s" | base64 -d)"
 runner_request_id="$(printf '%%s' "%[6]s" | base64 -d)"
 sandbox_id="$(printf '%%s' "%[7]s" | base64 -d)"
-cache_s3_region="$(printf '%%s' "%[9]s" | base64 -d)"
-cache_s3_bucket="$(printf '%%s' "%[10]s" | base64 -d)"
-cache_s3_endpoint="$(printf '%%s' "%[11]s" | base64 -d)"
-cache_s3_read_prefixes="$(printf '%%s' "%[12]s" | base64 -d)"
-cache_s3_write_prefix="$(printf '%%s' "%[13]s" | base64 -d)"
-cache_s3_access_key="$(printf '%%s' "%[14]s" | base64 -d)"
-cache_s3_secret_key="$(printf '%%s' "%[15]s" | base64 -d)"
-cache_s3_session_token="$(printf '%%s' "%[16]s" | base64 -d)"
-
-# Inject Cache S3 STS credentials for qiniu/actions-cache
-if [ -n "$cache_s3_bucket" ] && [ -n "$cache_s3_access_key" ] && [ -n "$cache_s3_secret_key" ]; then
-  export RUNS_ON_S3_CREDENTIALS_URL="$(printf '%%s' "%[18]s" | base64 -d)"
-  export RUNS_ON_S3_CREDENTIALS_TOKEN="$(printf '%%s' "%[19]s" | base64 -d)"
-  export RUNS_ON_S3_BUCKET_CACHE="$cache_s3_bucket"
-  if [ -n "$cache_s3_endpoint" ]; then
-    export RUNS_ON_S3_BUCKET_ENDPOINT="$cache_s3_endpoint"
-  fi
-  export RUNS_ON_AWS_REGION="$cache_s3_region"
-  export RUNS_ON_S3_FORCE_PATH_STYLE="true"
-  # qiniu/actions-cache reads these dedicated variables into an explicit S3
-  # client provider, so workflow AWS credential changes cannot replace them.
-  export RUNS_ON_S3_ACCESS_KEY_ID="$cache_s3_access_key"
-  export RUNS_ON_S3_SECRET_ACCESS_KEY="$cache_s3_secret_key"
-  if [ -n "$cache_s3_session_token" ]; then
-    export RUNS_ON_S3_SESSION_TOKEN="$cache_s3_session_token"
-  fi
-  # Keep AWS-compatible names for SDKs used by workflow steps. The cache action
-  # snapshots the runnerd-specific names into an explicit S3 client provider.
-  export AWS_ACCESS_KEY_ID="$cache_s3_access_key"
-  export AWS_SECRET_ACCESS_KEY="$cache_s3_secret_key"
-  if [ -n "$cache_s3_session_token" ]; then
-    export AWS_SESSION_TOKEN="$cache_s3_session_token"
-  fi
-  if [ -n "$cache_s3_read_prefixes" ]; then
-    export RUNS_ON_S3_CACHE_READ_PREFIXES="$cache_s3_read_prefixes"
-  else
-    echo "cache S3 read scopes are missing; restore is disabled" >&2
-  fi
-  if [ -n "$cache_s3_write_prefix" ]; then
-    export RUNS_ON_S3_CACHE_WRITE_PREFIX="$cache_s3_write_prefix"
-  else
-    echo "cache S3 write scope is missing; save is disabled" >&2
-  fi
+if [ -n "%[11]s" ]; then
   # Tune qiniu/actions-cache upload/download concurrency for better throughput.
   export UPLOAD_QUEUE_SIZE="${UPLOAD_QUEUE_SIZE:-16}"
   export UPLOAD_PART_SIZE="${UPLOAD_PART_SIZE:-16}"
   export DOWNLOAD_QUEUE_SIZE="${DOWNLOAD_QUEUE_SIZE:-16}"
   export DOWNLOAD_PART_SIZE="${DOWNLOAD_PART_SIZE:-16}"
-  echo "injected cache S3 STS credentials for qiniu/actions-cache (upload_queue=${UPLOAD_QUEUE_SIZE} upload_part=${UPLOAD_PART_SIZE}MiB download_queue=${DOWNLOAD_QUEUE_SIZE} download_part=${DOWNLOAD_PART_SIZE}MiB)"
-elif [ -n "$cache_s3_bucket" ]; then
-  echo "cache S3 configuration is incomplete; skipping credential injection" >&2
 fi
 export RUNNERD_SANDBOX_ID="$sandbox_id"
 export RUNNERD_REQUEST_ID="$runner_request_id"
@@ -338,15 +293,6 @@ fi
 cat >"$hook_root/job-started.sh" <<'HOOK'
 #!/usr/bin/env bash
 # Hook stdout is processed by the Runner before any workflow step starts.
-for cache_secret in "${RUNS_ON_S3_CREDENTIALS_TOKEN:-}" "${RUNS_ON_S3_ACCESS_KEY_ID:-}" "${RUNS_ON_S3_SECRET_ACCESS_KEY:-}" "${RUNS_ON_S3_SESSION_TOKEN:-}"; do
-  if [ -n "$cache_secret" ]; then
-    cache_secret="${cache_secret//%%/%%25}"
-    cache_secret="${cache_secret//$'\r'/%%0D}"
-    cache_secret="${cache_secret//$'\n'/%%0A}"
-    printf '::add-mask::%%s\n' "$cache_secret"
-  fi
-done
-unset cache_secret
 effective_runner_version="$("$RUNNERD_RUNNER_LISTENER" --version 2>/dev/null || true)"
 if [ -n "${RUNNERD_HOOK_SIGNAL_PATH:-}" ] && [ -p "$RUNNERD_HOOK_SIGNAL_PATH" ]; then
   {
@@ -365,6 +311,44 @@ elif [ -n "${RUNNERD_HOOK_SIGNAL_FALLBACK_PATH:-}" ]; then
     mv -f "$fallback_tmp" "$RUNNERD_HOOK_SIGNAL_FALLBACK_PATH"
   else
     rm -f "$fallback_tmp"
+  fi
+fi
+if [ -n "%[11]s" ] && [ -n "${GITHUB_ENV:-}" ]; then
+  cache_url="$(printf '%%s' '%[10]s' | base64 -d)"
+  cache_token="$(printf '%%s' '%[11]s' | base64 -d)"
+  # Keep the bearer out of argv. Do not follow redirects or use an error body.
+  if result="$(printf 'header = "Authorization: Bearer %%s"\n' "$cache_token" |
+      curl -q -fs --config - --max-time 15 -X POST -H 'X-Runnerd-Cache-Bootstrap: 1' -w '\n%%{http_code}' "$cache_url")" &&
+      [ "${result##*$'\n'}" = 200 ]; then
+    cache_env="${result%%$'\n'*}"
+    # Validate the entire response before emitting any masks or environment.
+    install_cache_env() {
+      local expected=(%[12]s) line name value index=0
+      local required=${#expected[@]}
+      expected+=(RUNS_ON_S3_CACHE_WRITE_PREFIX)
+      [[ "$cache_env" != *$'\r'* && "$cache_env" == *$'\n' ]] || return 1
+      while IFS= read -r line; do
+        [[ "$line" == "${expected[index]}="?* ]] || return 1
+        value="${line#*=}"
+        [[ "$value" =~ [^[:space:]] ]] || return 1
+        case "${expected[index]}" in
+          RUNS_ON_S3_CREDENTIALS_URL) [[ "$value" == "$cache_url" ]] || return 1 ;;
+          RUNS_ON_S3_CREDENTIALS_TOKEN) [[ "$value" == "$cache_token" ]] || return 1 ;;
+        esac
+        index=$((index + 1))
+      done <<< "${cache_env%%$'\n'}"
+      (( index >= required && index <= ${#expected[@]} )) || return 1
+      while IFS= read -r line; do
+        name="${line%%%%=*}"
+        value="${line#*=}"
+        case "$name" in
+          RUNS_ON_S3_CREDENTIALS_TOKEN|RUNS_ON_S3_ACCESS_KEY_ID|RUNS_ON_S3_SECRET_ACCESS_KEY|RUNS_ON_S3_SESSION_TOKEN)
+            printf '::add-mask::%%s\n' "${value//%%/%%25}" ;;
+        esac
+      done <<< "${cache_env%%$'\n'}"
+      printf '%%s' "$cache_env" >> "$GITHUB_ENV"
+    }
+    install_cache_env || echo 'Cache credentials unavailable'
   fi
 fi
 echo "::notice title=Qiniu sandbox::sandbox_id=${RUNNERD_SANDBOX_ID} runner_request_id=${RUNNERD_REQUEST_ID} runner_name=${RUNNERD_RUNNER_NAME}"

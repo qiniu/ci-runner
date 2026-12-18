@@ -123,3 +123,38 @@ func normalizeAccountSecretKeyType(keyType string) string {
 func normalizeAccountScopeType(scopeType string) string {
 	return strings.ToLower(strings.TrimSpace(scopeType))
 }
+
+// One encrypted snapshot binds the audience and region to the credential pair.
+const (
+	CacheDefaultScope = "admin_cache"
+	CacheDefaultKey   = "s3"
+)
+
+func (s *DBStore) CompareAndSwapCacheDefault(previous, next string) error {
+	db, err := s.dbOrEnsure()
+	if err != nil {
+		return err
+	}
+	row := accountSecretRecord{ScopeType: CacheDefaultScope, ScopeID: 1, KeyType: CacheDefaultKey, EncryptedValue: next}
+	var result *gorm.DB
+	if previous == "" {
+		if next == "" {
+			return ErrConflict
+		}
+		result = db.Clauses(clause.OnConflict{DoNothing: true}).Create(&row)
+	} else {
+		query := db.Model(&accountSecretRecord{}).Where("scope_type = ? AND scope_id = ? AND key_type = ? AND encrypted_value = ?", CacheDefaultScope, 1, CacheDefaultKey, previous)
+		if next == "" {
+			result = query.Delete(&accountSecretRecord{})
+		} else {
+			result = query.Update("encrypted_value", next)
+		}
+	}
+	if result.Error != nil {
+		return result.Error
+	}
+	if result.RowsAffected != 1 {
+		return ErrConflict
+	}
+	return nil
+}

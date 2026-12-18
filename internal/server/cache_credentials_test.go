@@ -21,7 +21,15 @@ import (
 func cacheRefreshFixture(t *testing.T) (*Server, string, state.RunnerState) {
 	t.Helper()
 	store := state.New(t.TempDir())
-	s := newTestServerWithoutLoops(t, store, "", &fakeSandbox{}, 1)
+	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/repos/owner/repo/actions/jobs/700" {
+			http.NotFound(w, r)
+			return
+		}
+		fmt.Fprint(w, `{"id":700,"status":"in_progress","runner_name":"e2b-refresh"}`)
+	}))
+	t.Cleanup(api.Close)
+	s := newTestServerWithoutLoops(t, store, api.URL, &fakeSandbox{}, 1)
 	s.cfg.SandboxTimeout = 24 * time.Hour
 	s.cfg.GitHubOAuthRedirectURL = "https://runner.example.test/auth/github/callback"
 	s.cfg.CacheSTSEndpoint = "https://sts.example.test"
@@ -33,7 +41,7 @@ func cacheRefreshFixture(t *testing.T) (*Server, string, state.RunnerState) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, st, err := store.CreateRequest(state.RunnerRequest{ID: "refresh", GitHubInstallationID: 17, RepositoryFullName: "owner/repo"}, nil)
+	_, st, err := store.CreateRequest(state.RunnerRequest{ID: "refresh", JobID: 700, RunnerName: "e2b-refresh", GitHubInstallationID: 17, RepositoryFullName: "owner/repo"}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -45,11 +53,11 @@ func cacheRefreshFixture(t *testing.T) (*Server, string, state.RunnerState) {
 	}
 	st, _ = store.ReadState(st.ID)
 	req, _ := store.ReadRequest(st.ID)
-	storage, err := s.cacheStorageForInstallation(17, st.SandboxAPIURL)
+	storage, err := s.cacheStorageForInstallation(context.Background(), 17, st.SandboxAPIURL)
 	if err != nil {
 		t.Fatal(err)
 	}
-	endpoint, token, err := s.issueCacheRefresh(req, st, storage, cacheScopeDecision{ReadScopes: []string{"scopes/pr-7", "scopes/branch-main"}}, CacheSTSCredentials{})
+	endpoint, token, err := s.issueCacheRefresh(req, st, storage, cacheScopeDecision{ReadScopes: []string{"scopes/pr-7", "scopes/branch-main"}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -96,6 +104,7 @@ func TestCacheRefreshSupportsLongJobsAndServerRestart(t *testing.T) {
 	// The grant is portable to a second process with the same config/store;
 	// no original node's in-memory session or watch ownership is required.
 	peer := newTestServerWithoutLoops(t, s.store, "", &fakeSandbox{}, 1)
+	peer.gh = s.gh
 	peer.cfg, peer.cacheSTS = s.cfg, s.cacheSTS
 	for _, server := range []*Server{s, peer} {
 		var wg sync.WaitGroup
@@ -267,18 +276,22 @@ func TestCacheRefreshAtEndOf24HourGrantAndAfterCredentialExpiry(t *testing.T) {
 		t.Fatal("post-job credential was not cached")
 	}
 	// Force the locally cached STS to expire; the still-live grant must renew it.
-	s.cacheCredentials.mu.Lock()
-	for key, entry := range s.cacheCredentials.entries {
-		entry.retryAt = time.Now().Add(-time.Minute)
-		s.cacheCredentials.entries[key] = entry
-	}
-	s.cacheCredentials.mu.Unlock()
+	expireCacheRefreshEntry(s)
 	if w := requestCacheCredentials(s, token); w.Code != 200 {
 		t.Fatal(w.Body.String())
 	}
 	if calls.Load() != 2 {
 		t.Fatal("expired STS was reused")
 	}
+}
+
+func expireCacheRefreshEntry(s *Server) {
+	s.cacheCredentials.mu.Lock()
+	for key, entry := range s.cacheCredentials.entries {
+		entry.retryAt = time.Now().Add(-time.Minute)
+		s.cacheCredentials.entries[key] = entry
+	}
+	s.cacheCredentials.mu.Unlock()
 }
 
 func TestCacheRefreshEndpointConfiguration(t *testing.T) {
@@ -300,9 +313,19 @@ func TestCacheSTSLifecycleRetainsInitialFailureAndInjectsRefresh(t *testing.T) {
 		t.Run(fmt.Sprint("failure=", fail), func(t *testing.T) {
 			fixture, _, _ := cacheRefreshFixture(t)
 			events := &lifecycleEventRecorder{}
+			var started atomic.Bool
+			var calls atomic.Int32
 			githubServer := newLifecycleGitHubServer(t, events)
 			defer githubServer.Close()
 			api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/repos/o/r/actions/jobs/701" {
+					if started.Load() {
+						fmt.Fprint(w, `{"id":701,"status":"in_progress","runner_name":"e2b-initial-cache"}`)
+					} else {
+						fmt.Fprint(w, `{"id":701,"status":"queued"}`)
+					}
+					return
+				}
 				if r.URL.Path == "/repos/o/r" {
 					writeJSON(w, 200, map[string]string{"full_name": "o/r", "default_branch": "main"})
 					return
@@ -311,7 +334,7 @@ func TestCacheSTSLifecycleRetainsInitialFailureAndInjectsRefresh(t *testing.T) {
 			}))
 			defer api.Close()
 			upsertLifecycleProfile(t, fixture.store, state.RunnerProfile{Name: "custom", Labels: []string{"self-hosted", "custom"}, TemplateID: "custom-template", Enabled: true, MaxConcurrency: 10})
-			sandbox := &lifecycleSandboxService{events: events, startResult: &sandboxrunner.StartResult{}}
+			sandbox := &lifecycleSandboxService{events: events, startResult: &sandboxrunner.StartResult{SandboxID: "sandbox", PID: 123}}
 			s := newRunnerLifecycleTestServer(t, fixture.store, api.URL, sandbox)
 			s.cfg.AuthEncryptionKey = fixture.cfg.AuthEncryptionKey
 			s.cfg.SandboxRegions = append(s.cfg.SandboxRegions[:0:0], fixture.cfg.SandboxRegions...)
@@ -328,6 +351,7 @@ func TestCacheSTSLifecycleRetainsInitialFailureAndInjectsRefresh(t *testing.T) {
 			s.cfg.GitHubOAuthRedirectURL = fixture.cfg.GitHubOAuthRedirectURL
 			s.cfg.CacheSTSEndpoint = fixture.cfg.CacheSTSEndpoint
 			s.cacheSTS = &http.Client{Transport: profileValidationTransportFunc(func(r *http.Request) (*http.Response, error) {
+				calls.Add(1)
 				var request qiniuSTSRequest
 				if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
 					t.Error(err)
@@ -341,12 +365,26 @@ func TestCacheSTSLifecycleRetainsInitialFailureAndInjectsRefresh(t *testing.T) {
 				}
 				return &http.Response{StatusCode: status, Body: io.NopCloser(strings.NewReader(body))}, nil
 			})}
-			createLifecycleRequestWithSandboxAPIURL(t, fixture.store, "initial-cache", "custom", 17, "https://cn-yangzhou-1-sandbox.qiniuapi.com")
+			if _, _, err := fixture.store.CreateRequest(state.RunnerRequest{ID: "initial-cache", JobID: 701, Source: "test", GitHubInstallationID: 17, RepositoryFullName: "o/r", Labels: []string{"self-hosted", "custom"}, ProfileName: "custom", RunnerName: "e2b-initial-cache", SandboxAPIURL: "https://cn-yangzhou-1-sandbox.qiniuapi.com"}, nil); err != nil {
+				t.Fatal(err)
+			}
 			go s.startClaimedRunner(s.loopCtx, queuedRunnerForTest(t, s.store, "initial-cache", "worker-cache"))
 			waitForState(t, s.store, "initial-cache", state.StatusRunning)
 			inputs := sandbox.startInputs()
 			if len(inputs) != 1 || inputs[0].Timeout != 24*time.Hour {
 				t.Fatal("24-hour Runner did not start")
+			}
+			if calls.Load() != 0 || inputs[0].CacheCredentialsToken == "" {
+				t.Fatal("expected only an unredeemed grant before assignment")
+			}
+			started.Store(true)
+			r := httptest.NewRequest(http.MethodPost, cacheCredentialsPath, nil)
+			r.Header.Set("Authorization", "Bearer "+inputs[0].CacheCredentialsToken)
+			r.Header.Set("X-Runnerd-Cache-Bootstrap", "1")
+			w := httptest.NewRecorder()
+			s.ServeHTTP(w, r)
+			if fail && w.Code != 503 || !fail && (w.Code != 200 || !strings.Contains(w.Body.String(), "RUNS_ON_S3_ACCESS_KEY_ID=sts-ak\n")) {
+				t.Fatalf("bootstrap returned %d", w.Code)
 			}
 			retained, _, err := s.store.ListRunnerEvents("initial-cache", 0, 100)
 			if err != nil {
@@ -363,18 +401,6 @@ func TestCacheSTSLifecycleRetainsInitialFailureAndInjectsRefresh(t *testing.T) {
 			}
 			if found != fail {
 				t.Fatalf("initial failure retained=%v want=%v", found, fail)
-			}
-			if fail {
-				if inputs[0].CacheCredentialsToken != "" || inputs[0].CacheS3AccessKeyID != "" {
-					t.Fatal("injected failed credentials")
-				}
-			} else {
-				if inputs[0].CacheCredentialsToken == "" || inputs[0].CacheS3AccessKeyID != "sts-ak" {
-					t.Fatal("missing cache capability or STS")
-				}
-				if w := requestCacheCredentials(s, inputs[0].CacheCredentialsToken); w.Code != 200 {
-					t.Fatalf("injected capability unusable: %d %s", w.Code, w.Body.String())
-				}
 			}
 		})
 	}
@@ -448,5 +474,125 @@ func TestCacheRefreshEquivalentCapabilityCannotBypassFailureBackoff(t *testing.T
 	}
 	if calls.Load() != 1 {
 		t.Fatalf("equivalent capability bypassed backoff: calls=%d", calls.Load())
+	}
+}
+
+func TestCacheRefreshAssignmentLookupBackoff(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		status  int
+		limited bool
+	}{
+		{"rate limited", 429, false},
+		{"secondary limit", 403, true},
+		{"unavailable", 503, false},
+		{"timeout", 408, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, token, st := cacheRefreshFixture(t)
+			var lookups, issued atomic.Int32
+			api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if lookups.Add(1) == 1 {
+					if tc.limited {
+						w.Header().Set("Retry-After", "30")
+					}
+					http.Error(w, "private-upstream-detail", tc.status)
+					return
+				}
+				fmt.Fprint(w, `{"id":700,"status":"in_progress","runner_name":"e2b-refresh"}`)
+			}))
+			t.Cleanup(api.Close)
+			s.gh = newTestServerWithoutLoops(t, s.store, api.URL, &fakeSandbox{}, 1).gh
+			s.cacheSTS = successfulCacheTransport(t, &issued, nil)
+			for range 5 {
+				w := requestCacheCredentials(s, token)
+				if w.Code != 503 || w.Header().Get("Retry-After") != "30" || strings.Contains(w.Body.String(), "private-upstream-detail") {
+					t.Fatalf("expected redacted retryable error, status=%d", w.Code)
+				}
+			}
+			if lookups.Load() != 1 || issued.Load() != 0 {
+				t.Fatalf("during backoff: lookups=%d issued=%d", lookups.Load(), issued.Load())
+			}
+			events, _, err := s.store.ListRunnerEvents(st.ID, 0, 20)
+			if err != nil || len(events) != 1 || !strings.Contains(events[0].Message, "GitHub job assignment lookup unavailable") || strings.Contains(events[0].Message, "private-upstream-detail") {
+				t.Fatal("expected one redacted assignment lookup diagnostic")
+			}
+			expireCacheRefreshEntry(s)
+			if w := requestCacheCredentials(s, token); w.Code != 200 || lookups.Load() != 2 || issued.Load() != 1 {
+				t.Fatalf("after backoff: status=%d lookups=%d issued=%d", w.Code, lookups.Load(), issued.Load())
+			}
+		})
+	}
+}
+
+func TestCacheRefreshAssignmentDenialAndRevocation(t *testing.T) {
+	s, token, st := cacheRefreshFixture(t)
+	var lookups, issued atomic.Int32
+	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if lookups.Add(1) == 1 {
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	t.Cleanup(api.Close)
+	s.gh = newTestServerWithoutLoops(t, s.store, api.URL, &fakeSandbox{}, 1).gh
+	s.cacheSTS = successfulCacheTransport(t, &issued, nil)
+	if w := requestCacheCredentials(s, token); w.Code != 403 || w.Header().Get("Retry-After") != "" {
+		t.Fatal("ordinary GitHub denial must not be retryable")
+	}
+	if w := requestCacheCredentials(s, token); w.Code != 503 {
+		t.Fatal(w.Code)
+	}
+	st.AssignedJobID = 999
+	if err := s.store.WriteState(st); err != nil {
+		t.Fatal(err)
+	}
+	if w := requestCacheCredentials(s, token); w.Code != 403 || lookups.Load() != 2 || issued.Load() != 0 {
+		t.Fatal("backoff masked revoked grant or issued credentials")
+	}
+}
+
+func TestCacheGrantRequiresMatchingAssignment(t *testing.T) {
+	for _, body := range []string{`{"id":701,"status":"in_progress","runner_name":"e2b-refresh"}`, `{"id":700,"status":"in_progress","runner_name":"other"}`, `{"id":700,"status":"completed","runner_name":"e2b-refresh"}`, `{}`} {
+		s, token, _ := cacheRefreshFixture(t)
+		api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { fmt.Fprint(w, body) }))
+		t.Cleanup(api.Close)
+		s.gh = newTestServerWithoutLoops(t, s.store, api.URL, &fakeSandbox{}, 1).gh
+		var calls atomic.Int32
+		s.cacheSTS = successfulCacheTransport(t, &calls, nil)
+		if w := requestCacheCredentials(s, token); w.Code != 403 || calls.Load() != 0 {
+			t.Fatal("accepted mismatched assignment", body, w.Code)
+		}
+	}
+	s, token, st := cacheRefreshFixture(t)
+	var calls atomic.Int32
+	s.cacheSTS = successfulCacheTransport(t, &calls, nil)
+	if w := requestCacheCredentials(s, token); w.Code != 200 {
+		t.Fatal(w.Code)
+	}
+	st.AssignedJobID = 999
+	if err := s.store.WriteState(st); err != nil {
+		t.Fatal(err)
+	}
+	if w := requestCacheCredentials(s, token); w.Code != 403 || calls.Load() != 1 {
+		t.Fatal("reused credentials after mismatch")
+	}
+}
+
+func TestCacheJobEnvironmentScopesAndLineSafety(t *testing.T) {
+	storage := &cacheS3{bucket: "bucket", region: "region", endpoint: "https://s3.test"}
+	grant := cacheRefreshGrant{BasePrefix: "cache/o/r", ReadScopes: []string{"scopes/pr-7", "scopes/main"}}
+	credentials := CacheSTSCredentials{AccessKeyID: "key", SecretAccessKey: "secret", SessionToken: "session=="}
+	for _, scope := range []string{"", "scopes/pr-7"} {
+		grant.WriteScope = scope
+		env, err := cacheJobEnvironment(storage, grant, credentials, "https://runner.test/cache/credentials", "cap")
+		if err != nil || !strings.Contains(env, `RUNS_ON_S3_CACHE_READ_PREFIXES=["cache/o/r/scopes/pr-7","cache/o/r/scopes/main"]`) || strings.Contains(env, "RUNS_ON_S3_CACHE_WRITE_PREFIX=") != (scope != "") || !strings.Contains(env, "RUNS_ON_S3_SESSION_TOKEN=session==\n") || strings.Contains("\n"+env, "\nAWS_") {
+			t.Fatal("unexpected cache environment")
+		}
+	}
+	storage.bucket = "bucket\nOTHER=value"
+	if env, err := cacheJobEnvironment(storage, grant, credentials, "endpoint", "cap"); err == nil || env != "" {
+		t.Fatal("accepted multiline environment")
 	}
 }

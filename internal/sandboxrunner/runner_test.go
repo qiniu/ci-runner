@@ -369,26 +369,17 @@ func TestEffectiveRunnerVersionCaptureRejectsWorkflowOnlyEvidence(t *testing.T) 
 	}
 }
 
-func TestStartScriptExportsScopedCachePrefixes(t *testing.T) {
+func TestStartScriptDefersCacheCredentialsToHook(t *testing.T) {
 	input := StartInput{
-		CacheS3Bucket:         "cache-bucket",
 		CacheCredentialsURL:   "https://runner.example/cache/credentials",
 		CacheCredentialsToken: "refresh-token",
-		CacheS3AccessKeyID:    "access-key",
-		CacheS3SecretKey:      "secret-key",
-		CacheS3ReadPrefixes:   `["cache/o/r/scopes/pr-7","cache/o/r/scopes/branch-main"]`,
-		CacheS3WritePrefix:    "cache/o/r/scopes/pr-7",
 	}
 	script := startScript(input, "sandbox-1")
 	for _, want := range []string{
-		"RUNS_ON_S3_CREDENTIALS_URL",
-		"RUNS_ON_S3_CREDENTIALS_TOKEN",
+		"X-Runnerd-Cache-Bootstrap",
+		"GITHUB_ENV",
 		base64.StdEncoding.EncodeToString([]byte(input.CacheCredentialsURL)),
 		base64.StdEncoding.EncodeToString([]byte(input.CacheCredentialsToken)),
-		"RUNS_ON_S3_CACHE_READ_PREFIXES",
-		"RUNS_ON_S3_CACHE_WRITE_PREFIX",
-		base64.StdEncoding.EncodeToString([]byte(input.CacheS3ReadPrefixes)),
-		base64.StdEncoding.EncodeToString([]byte(input.CacheS3WritePrefix)),
 	} {
 		if !strings.Contains(script, want) {
 			t.Fatalf("script missing %q:\n%s", want, script)
@@ -5446,25 +5437,94 @@ func TestSandboxTimeoutSecondsRoundsUpAndClamps(t *testing.T) {
 	}
 }
 
-func TestJobStartedHookMasksCacheCredentialsBeforeWorkflow(t *testing.T) {
-	script := startScript(StartInput{}, "sandbox-1")
-	_, hook, ok := strings.Cut(script, "cat >\"$hook_root/job-started.sh\" <<'HOOK'\n")
-	if !ok {
-		t.Fatal("job-started hook missing")
-	}
-	hook, _, ok = strings.Cut(hook, "\nHOOK\n")
-	if !ok {
-		t.Fatal("job-started hook terminator missing")
-	}
-	cmd := exec.Command("bash", "-c", hook)
-	cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "RUNNERD_RUNNER_LISTENER=/nonexistent/listener", "RUNS_ON_S3_CREDENTIALS_TOKEN=cap%ability\nline", "RUNS_ON_S3_ACCESS_KEY_ID=sts-ak", "RUNS_ON_S3_SECRET_ACCESS_KEY=sts-sk", "RUNS_ON_S3_SESSION_TOKEN=sts-session"}
-	output, err := cmd.CombinedOutput()
-	if err != nil {
-		t.Fatalf("hook: %v %s", err, output)
-	}
-	for _, want := range []string{"::add-mask::cap%25ability%0Aline", "::add-mask::sts-ak", "::add-mask::sts-sk", "::add-mask::sts-session"} {
-		if !strings.Contains(string(output), want) {
-			t.Fatalf("mask absent: %s", want)
-		}
+func TestJobStartedHookValidatesCacheCredentialsBeforeWorkflow(t *testing.T) {
+	input := StartInput{CacheCredentialsToken: "cap%ability", CacheCredentialsURL: "https://runner.test/cache/credentials"}
+	const valid = `RUNS_ON_S3_BUCKET_CACHE=bucket
+RUNS_ON_S3_BUCKET_ENDPOINT=https://s3.test
+RUNS_ON_AWS_REGION=us-north-1
+RUNS_ON_S3_FORCE_PATH_STYLE=true
+RUNS_ON_S3_CACHE_READ_PREFIXES=["cache/o/r/scopes/main"]
+RUNS_ON_S3_CREDENTIALS_URL=https://runner.test/cache/credentials
+RUNS_ON_S3_CREDENTIALS_TOKEN=cap%ability
+RUNS_ON_S3_ACCESS_KEY_ID=sts-ak
+RUNS_ON_S3_SECRET_ACCESS_KEY=sts-sk
+RUNS_ON_S3_SESSION_TOKEN=sts-session==
+`
+	for _, platform := range []string{"bash", "pwsh"} {
+		t.Run(platform, func(t *testing.T) {
+			var hook string
+			dir := t.TempDir()
+			if platform == "bash" {
+				_, part, ok := strings.Cut(startScript(input, "sandbox-1"), "cat >\"$hook_root/job-started.sh\" <<'HOOK'\n")
+				if !ok {
+					t.Fatal("missing Linux hook")
+				}
+				hook, _, ok = strings.Cut(part, "\nHOOK\n")
+				if !ok {
+					t.Fatal("missing Linux hook terminator")
+				}
+				writeExecutable(t, filepath.Join(dir, "curl"), `#!/bin/sh
+grep -q 'Bearer cap%ability' || exit 1
+printf '%s\n%s' "$BODY" "$STATUS"
+`)
+			} else {
+				_, part, ok := strings.Cut(windowsStartScript(input, "sandbox-1"), "job-started.ps1') -Encoding ASCII -Value @'\n")
+				if !ok {
+					t.Fatal("missing Windows hook")
+				}
+				hook, _, ok = strings.Cut(part, "\n'@")
+				if !ok || !strings.Contains(hook, cacheBootstrapKeys) {
+					t.Fatal("missing Windows hook validation")
+				}
+				if _, err := exec.LookPath("pwsh"); err != nil {
+					t.Skip("PowerShell unavailable")
+				}
+				hook = `function Invoke-WebRequest { return [pscustomobject]@{ StatusCode = [int]$env:STATUS; Content = $env:BODY } }
+` + hook
+			}
+			for _, tc := range []struct {
+				name, body, status string
+				valid              bool
+			}{
+				{"read", valid, "200", true},
+				{"write", valid + "RUNS_ON_S3_CACHE_WRITE_PREFIX=cache/o/r/scopes/main\n", "200", true},
+				{"denied", "secret-body", "403", false},
+				{"json", "{\"secret_access_key\":\"secret-body\"}\n", "200", false},
+				{"html", "<html>secret-body</html>\n", "200", false},
+				{"unexpected", valid + "AWS_ACCESS_KEY_ID=secret-body\n", "200", false},
+				{"duplicate", valid + "RUNS_ON_S3_SESSION_TOKEN=secret-body\n", "200", false},
+				{"empty", strings.Replace(valid, "sts-sk", "", 1), "200", false},
+				{"partial", strings.Split(valid, "RUNS_ON_S3_SESSION_TOKEN")[0], "200", false},
+				{"redirect", strings.Replace(valid, "runner.test", "other.test", 1), "200", false},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					envFile := filepath.Join(t.TempDir(), "env")
+					cmd := exec.Command("bash", "-c", hook)
+					if platform == "pwsh" {
+						cmd = exec.Command("pwsh", "-NoProfile", "-NonInteractive", "-Command", hook)
+					}
+					cmd.Env = []string{"PATH=" + dir + ":" + os.Getenv("PATH"), "HOME=" + dir, "POWERSHELL_TELEMETRY_OPTOUT=1", "RUNNERD_RUNNER_LISTENER=/nonexistent/listener", "GITHUB_ENV=" + envFile, "STATUS=" + tc.status, "BODY=" + tc.body, "AWS_ACCESS_KEY_ID=workflow-key"}
+					output, err := cmd.CombinedOutput()
+					if err != nil || strings.Contains(string(output), "secret-body") {
+						t.Fatal("hook failed or exposed response", err)
+					}
+					data, err := os.ReadFile(envFile)
+					if !tc.valid {
+						if !os.IsNotExist(err) || strings.Contains(string(output), "sts-sk") {
+							t.Fatal("hook accepted malformed credentials")
+						}
+						return
+					}
+					if err != nil || string(data) != tc.body {
+						t.Fatalf("unexpected cache environment: %v", err)
+					}
+					for _, want := range []string{"::add-mask::cap%25ability", "::add-mask::sts-ak", "::add-mask::sts-sk", "::add-mask::sts-session=="} {
+						if !strings.Contains(string(output), want) {
+							t.Fatalf("mask absent: %s", want)
+						}
+					}
+				})
+			}
+		})
 	}
 }

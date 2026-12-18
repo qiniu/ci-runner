@@ -584,8 +584,8 @@ func (s *Server) startClaimedRunner(ctx context.Context, claim state.RunnerState
 		}
 
 		cacheCredentialsStartedAt := time.Now()
-		if req.GitHubInstallationID > 0 {
-			storage, storageErr := s.cacheStorageForInstallation(req.GitHubInstallationID, sandboxConfig.APIURL)
+		if req.GitHubInstallationID > 0 && req.JobID > 0 {
+			storage, storageErr := s.cacheStorageForInstallation(createCtx, req.GitHubInstallationID, sandboxConfig.APIURL)
 			if storageErr != nil {
 				if !errors.Is(storageErr, state.ErrCacheServiceNotConfigured) {
 					s.recordCacheFailure(createCtx, id, st.ProvisionAttemptID, "configuration", storageErr)
@@ -594,34 +594,14 @@ func (s *Server) startClaimedRunner(ctx context.Context, claim state.RunnerState
 					s.logger.Debug("cache storage is not configured", "id", id)
 				}
 			} else {
-				cacheBasePrefix := storage.prefix + "/" + req.RepositoryFullName
 				scopeDecision := s.cacheScopesForWorkflow(createCtx, req.RepositoryFullName, st)
 				s.logger.Debug("cache STS scope decision", "id", id, "decision", scopeDecision.Decision, "pull_request", scopeDecision.PullRequest, "write_scope", scopeDecision.WriteScope, "read_scopes", scopeDecision.ReadScopes)
 
-				stsCreds, stsErr := generateCacheSTS(createCtx, cacheSTSCredentialConfig{
-					Bucket: storage.bucket, AccessKeyID: storage.accessKeyID, SecretAccessKey: storage.secretKey,
-				}, cacheBasePrefix, scopeDecision.WriteScope, scopeDecision.ReadScopes, s.cfg.CacheSTSEndpoint, cacheSTSDurationSeconds(s.cfg.SandboxTimeout), s.cacheSTS)
-				if stsErr != nil {
-					s.logger.Warn("failed to generate cache STS", "id", id, "error", stsErr)
-					s.recordCacheFailure(createCtx, id, st.ProvisionAttemptID, "initial_credentials", stsErr)
-				} else if readPrefixesJSON, marshalErr := cacheScopePrefixesJSON(cacheBasePrefix, scopeDecision.ReadScopes); marshalErr != nil {
-					s.logger.Warn("failed to encode cache read prefixes", "id", id, "error", marshalErr)
-					s.recordCacheFailure(createCtx, id, st.ProvisionAttemptID, "read_scopes", marshalErr)
-				} else if refreshURL, refreshToken, refreshErr := s.issueCacheRefresh(req, st, storage, scopeDecision, stsCreds); refreshErr != nil {
+				if refreshURL, refreshToken, refreshErr := s.issueCacheRefresh(req, st, storage, scopeDecision); refreshErr != nil {
 					s.recordCacheFailure(createCtx, id, st.ProvisionAttemptID, "refresh_configuration", refreshErr)
 				} else {
 					input.CacheCredentialsURL = refreshURL
 					input.CacheCredentialsToken = refreshToken
-					input.CacheS3Region = storage.region
-					input.CacheS3Bucket = storage.bucket
-					input.CacheS3Endpoint = storage.endpoint
-					input.CacheS3ReadPrefixes = readPrefixesJSON
-					if scopeDecision.WriteScope != "" {
-						input.CacheS3WritePrefix = cacheBasePrefix + "/" + scopeDecision.WriteScope
-					}
-					input.CacheS3AccessKeyID = stsCreds.AccessKeyID
-					input.CacheS3SecretKey = stsCreds.SecretAccessKey
-					input.CacheS3SessionToken = stsCreds.SessionToken
 				}
 			}
 		}

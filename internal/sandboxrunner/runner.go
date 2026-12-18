@@ -69,14 +69,6 @@ type StartInput struct {
 	RequireDocker         bool
 	Timeout               time.Duration
 	CommandContext        context.Context
-	CacheS3Region         string
-	CacheS3Bucket         string
-	CacheS3Endpoint       string
-	CacheS3ReadPrefixes   string
-	CacheS3WritePrefix    string
-	CacheS3AccessKeyID    string
-	CacheS3SecretKey      string
-	CacheS3SessionToken   string
 	CacheCredentialsURL   string
 	CacheCredentialsToken string
 	OnStdout              func([]byte)
@@ -1322,6 +1314,12 @@ func windowsStartScript(input StartInput, sandboxID string) string {
 	return renderStartScript(windowsStartRunnerScriptTemplate, input, sandboxID)
 }
 
+// Both job-start hooks accept only the ordered cacheJobEnvironment response.
+// The write prefix is optional and must come last for writable grants.
+const cacheBootstrapKeys = "RUNS_ON_S3_BUCKET_CACHE RUNS_ON_S3_BUCKET_ENDPOINT RUNS_ON_AWS_REGION " +
+	"RUNS_ON_S3_FORCE_PATH_STYLE RUNS_ON_S3_CACHE_READ_PREFIXES RUNS_ON_S3_CREDENTIALS_URL " +
+	"RUNS_ON_S3_CREDENTIALS_TOKEN RUNS_ON_S3_ACCESS_KEY_ID RUNS_ON_S3_SECRET_ACCESS_KEY RUNS_ON_S3_SESSION_TOKEN"
+
 func renderStartScript(template string, input StartInput, sandboxID string) string {
 	labels := strings.Join(input.Labels, ",")
 	requireDocker := "0"
@@ -1338,17 +1336,10 @@ func renderStartScript(template string, input StartInput, sandboxID string) stri
 		base64.StdEncoding.EncodeToString([]byte(input.RequestID)),
 		base64.StdEncoding.EncodeToString([]byte(sandboxID)),
 		requireDocker,
-		base64.StdEncoding.EncodeToString([]byte(input.CacheS3Region)),
-		base64.StdEncoding.EncodeToString([]byte(input.CacheS3Bucket)),
-		base64.StdEncoding.EncodeToString([]byte(input.CacheS3Endpoint)),
-		base64.StdEncoding.EncodeToString([]byte(input.CacheS3ReadPrefixes)),
-		base64.StdEncoding.EncodeToString([]byte(input.CacheS3WritePrefix)),
-		base64.StdEncoding.EncodeToString([]byte(input.CacheS3AccessKeyID)),
-		base64.StdEncoding.EncodeToString([]byte(input.CacheS3SecretKey)),
-		base64.StdEncoding.EncodeToString([]byte(input.CacheS3SessionToken)),
 		base64.StdEncoding.EncodeToString([]byte(runnerApplicationsManifest(input.Platform, input.RunnerApplications))),
 		base64.StdEncoding.EncodeToString([]byte(input.CacheCredentialsURL)),
 		base64.StdEncoding.EncodeToString([]byte(input.CacheCredentialsToken)),
+		cacheBootstrapKeys,
 	)
 }
 

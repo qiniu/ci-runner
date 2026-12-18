@@ -97,7 +97,7 @@ if ('%[8]s' -eq '1') {
   Fail 'Docker daemon is required for this managed runner but Windows runners do not provide Docker'
 }
 
-$runnerApplicationsManifest = Decode-Argument '%[17]s'
+$runnerApplicationsManifest = Decode-Argument '%[9]s'
 if ($runnerApplicationsManifest) {
   $runnerArchitecture = switch ($env:PROCESSOR_ARCHITECTURE) {
     'AMD64' { 'x64' }
@@ -232,58 +232,13 @@ $runnerLabels = Decode-Argument '%[4]s'
 $runnerGroup = Decode-Argument '%[5]s'
 $runnerRequestID = Decode-Argument '%[6]s'
 $sandboxID = Decode-Argument '%[7]s'
-$cacheS3Region = Decode-Argument '%[9]s'
-$cacheS3Bucket = Decode-Argument '%[10]s'
-$cacheS3Endpoint = Decode-Argument '%[11]s'
-$cacheS3ReadPrefixes = Decode-Argument '%[12]s'
-$cacheS3WritePrefix = Decode-Argument '%[13]s'
-$cacheS3AccessKey = Decode-Argument '%[14]s'
-$cacheS3SecretKey = Decode-Argument '%[15]s'
-$cacheS3SessionToken = Decode-Argument '%[16]s'
-
-# Inject Cache S3 STS credentials for qiniu/actions-cache
-if ($cacheS3Bucket -and $cacheS3AccessKey -and $cacheS3SecretKey) {
-  $env:RUNS_ON_S3_CREDENTIALS_URL = Decode-Argument '%[18]s'
-  $env:RUNS_ON_S3_CREDENTIALS_TOKEN = Decode-Argument '%[19]s'
-  $env:RUNS_ON_S3_BUCKET_CACHE = $cacheS3Bucket
-  if ($cacheS3Endpoint) {
-    $env:RUNS_ON_S3_BUCKET_ENDPOINT = $cacheS3Endpoint
-  }
-  $env:RUNS_ON_AWS_REGION = $cacheS3Region
-  $env:RUNS_ON_S3_FORCE_PATH_STYLE = 'true'
-  # qiniu/actions-cache reads these dedicated variables into an explicit S3
-  # client provider, so workflow AWS credential changes cannot replace them.
-  $env:RUNS_ON_S3_ACCESS_KEY_ID = $cacheS3AccessKey
-  $env:RUNS_ON_S3_SECRET_ACCESS_KEY = $cacheS3SecretKey
-  if ($cacheS3SessionToken) {
-    $env:RUNS_ON_S3_SESSION_TOKEN = $cacheS3SessionToken
-  }
-  # Keep AWS-compatible names for SDKs used by workflow steps.
-  $env:AWS_ACCESS_KEY_ID = $cacheS3AccessKey
-  $env:AWS_SECRET_ACCESS_KEY = $cacheS3SecretKey
-  if ($cacheS3SessionToken) {
-    $env:AWS_SESSION_TOKEN = $cacheS3SessionToken
-  }
-  if ($cacheS3ReadPrefixes) {
-    $env:RUNS_ON_S3_CACHE_READ_PREFIXES = $cacheS3ReadPrefixes
-  } else {
-    [Console]::Error.WriteLine('cache S3 read scopes are missing; restore is disabled')
-  }
-  if ($cacheS3WritePrefix) {
-    $env:RUNS_ON_S3_CACHE_WRITE_PREFIX = $cacheS3WritePrefix
-  } else {
-    [Console]::Error.WriteLine('cache S3 write scope is missing; save is disabled')
-  }
+if ('%[11]s') {
   # Tune qiniu/actions-cache upload/download concurrency for better throughput.
   if (-not $env:UPLOAD_QUEUE_SIZE) { $env:UPLOAD_QUEUE_SIZE = '16' }
   if (-not $env:UPLOAD_PART_SIZE) { $env:UPLOAD_PART_SIZE = '16' }
   if (-not $env:DOWNLOAD_QUEUE_SIZE) { $env:DOWNLOAD_QUEUE_SIZE = '16' }
   if (-not $env:DOWNLOAD_PART_SIZE) { $env:DOWNLOAD_PART_SIZE = '16' }
-  Write-Output "injected cache S3 STS credentials for qiniu/actions-cache (upload_queue=$($env:UPLOAD_QUEUE_SIZE) upload_part=$($env:UPLOAD_PART_SIZE)MiB download_queue=$($env:DOWNLOAD_QUEUE_SIZE) download_part=$($env:DOWNLOAD_PART_SIZE)MiB)"
-} elseif ($cacheS3Bucket) {
-  [Console]::Error.WriteLine('cache S3 configuration is incomplete; skipping credential injection')
 }
-
 $env:RUNNERD_SANDBOX_ID = $sandboxID
 $env:RUNNERD_REQUEST_ID = $runnerRequestID
 $env:RUNNERD_RUNNER_NAME = $runnerName
@@ -295,11 +250,6 @@ $hookSignalPath = Join-Path $hookRoot 'job-started.signal'
 Remove-Item -LiteralPath $hookSignalPath, "$hookSignalPath.tmp" -Force -ErrorAction SilentlyContinue
 $env:RUNNERD_HOOK_SIGNAL_FALLBACK_PATH = $hookSignalPath
 Set-Content -LiteralPath (Join-Path $hookRoot 'job-started.ps1') -Encoding ASCII -Value @'
-# Mask credentials before any workflow step; never relay them to runnerd.
-foreach ($secret in @($env:RUNS_ON_S3_CREDENTIALS_TOKEN, $env:RUNS_ON_S3_ACCESS_KEY_ID, $env:RUNS_ON_S3_SECRET_ACCESS_KEY, $env:RUNS_ON_S3_SESSION_TOKEN)) {
-  if ($secret) { Write-Output ('::add-mask::' + $secret.Replace('%%', '%%25').Replace("`r", '%%0D').Replace("`n", '%%0A')) }
-}
-Remove-Variable secret
 $effectiveRunnerVersion = ''
 try {
   $effectiveRunnerVersion = ((& $env:RUNNERD_RUNNER_LISTENER --version 2>$null) | Out-String).Trim()
@@ -322,6 +272,42 @@ if ($env:RUNNERD_HOOK_SIGNAL_FALLBACK_PATH) {
     Start-Sleep -Milliseconds 50
   }
   Remove-Item -LiteralPath $env:RUNNERD_HOOK_SIGNAL_FALLBACK_PATH -Force -ErrorAction SilentlyContinue
+}
+if ('%[11]s' -and $env:GITHUB_ENV) {
+  function Decode-Argument([string]$value) {
+    return [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($value))
+  }
+  try {
+    $url = Decode-Argument '%[10]s'
+    $token = Decode-Argument '%[11]s'
+    $headers = @{ Authorization = "Bearer $token"; 'X-Runnerd-Cache-Bootstrap' = '1' }
+    $response = Invoke-WebRequest -UseBasicParsing -Method Post -Uri $url -Headers $headers -MaximumRedirection 0 -TimeoutSec 15 -ErrorAction Stop
+    if ($response.StatusCode -eq 200) {
+      # Reject partial payloads, redirects to login pages and legacy JSON.
+      $content = [string]$response.Content
+      if ($content -match "[`r`0]" -or !$content.EndsWith("`n")) { throw 'Invalid cache response' }
+      $lines = $content.Substring(0, $content.Length - 1).Split("`n")
+      $expected = '%[12]s'.Split(' ')
+      if ($lines.Length -eq $expected.Length + 1) { $expected += 'RUNS_ON_S3_CACHE_WRITE_PREFIX' }
+      if ($lines.Length -ne $expected.Length) { throw 'Invalid cache response' }
+      for ($i = 0; $i -lt $expected.Length; $i++) {
+        $prefix = $expected[$i] + '='
+        if (!$lines[$i].StartsWith($prefix, [StringComparison]::Ordinal)) { throw 'Invalid cache response' }
+        $value = $lines[$i].Substring($prefix.Length)
+        if ([string]::IsNullOrWhiteSpace($value)) { throw 'Invalid cache response' }
+        if ($expected[$i] -eq 'RUNS_ON_S3_CREDENTIALS_URL' -and $value -cne $url) { throw 'Invalid cache response' }
+        if ($expected[$i] -eq 'RUNS_ON_S3_CREDENTIALS_TOKEN' -and $value -cne $token) { throw 'Invalid cache response' }
+      }
+      foreach ($line in $lines) {
+        if ($line -match '^RUNS_ON_S3_(CREDENTIALS_TOKEN|ACCESS_KEY_ID|SECRET_ACCESS_KEY|SESSION_TOKEN)=(.+)$') {
+          Write-Output ('::add-mask::' + $Matches[2].Replace('%%', '%%25'))
+        }
+      }
+      [IO.File]::AppendAllText($env:GITHUB_ENV, $content, [Text.UTF8Encoding]::new($false))
+    }
+  } catch {
+    Write-Output 'Cache credentials unavailable'
+  }
 }
 Write-Output "::notice title=Qiniu sandbox::sandbox_id=$($env:RUNNERD_SANDBOX_ID) runner_request_id=$($env:RUNNERD_REQUEST_ID) runner_name=$($env:RUNNERD_RUNNER_NAME)"
 Write-Output "Qiniu sandbox id: $($env:RUNNERD_SANDBOX_ID)"
