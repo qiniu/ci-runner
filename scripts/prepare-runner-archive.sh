@@ -57,7 +57,8 @@ cleanup() {
   if [ -n "$temporary_chunks" ] && [ -d "$temporary_chunks" ]; then
     find "$temporary_chunks" -depth -delete
   fi
-  find "$lock_dir" -depth -delete
+  find "$lock_owner_file" -delete
+  rmdir "$lock_dir"
 }
 trap cleanup EXIT
 
