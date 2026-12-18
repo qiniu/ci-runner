@@ -46,12 +46,18 @@ while ! mkdir "$lock_dir" 2>/dev/null; do
   sleep 1
   lock_wait=$((lock_wait + 1))
 done
+lock_owner_pid="$BASHPID"
+lock_owner_file="$lock_dir/owner-$lock_owner_pid"
+: >"$lock_owner_file"
 temporary_chunks=""
 cleanup() {
+  if [ "$BASHPID" -ne "$lock_owner_pid" ] || [ ! -f "$lock_owner_file" ]; then
+    return
+  fi
   if [ -n "$temporary_chunks" ] && [ -d "$temporary_chunks" ]; then
     find "$temporary_chunks" -depth -delete
   fi
-  rmdir "$lock_dir"
+  find "$lock_dir" -depth -delete
 }
 trap cleanup EXIT
 
