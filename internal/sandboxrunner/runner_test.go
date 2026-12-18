@@ -377,6 +377,7 @@ func TestStartScriptDefersCacheCredentialsToHook(t *testing.T) {
 	script := startScript(input, "sandbox-1")
 	for _, want := range []string{
 		"X-Runnerd-Cache-Bootstrap",
+		"--max-time 25 -X POST",
 		"GITHUB_ENV",
 		base64.StdEncoding.EncodeToString([]byte(input.CacheCredentialsURL)),
 		base64.StdEncoding.EncodeToString([]byte(input.CacheCredentialsToken)),

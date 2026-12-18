@@ -10,7 +10,11 @@
 
 ## Cache STS 刷新
 
-运行 `go test -race -tags development ./internal/state ./internal/server ./internal/sandboxrunner -run 'Test(RunnerCache|CacheRefresh|CacheSTS|GenerateCacheSTS|StartScriptExportsScopedCache|WindowsStartScriptEncodes)'`。夹具验证：不缩短 24 小时 Sandbox 超时的 3600 秒上限、任务结束前刷新、原始只读策略不扩权、并发合并、共享状态的新 Server 实例、STS 过期后刷新、停止／重试／配置变更（包括上游调用期间）撤销，以及请求取消后仍安全持久化的 `cache_sts` 事件。共享刷新不受单个调用方取消影响，等价刷新凭证编码也不能绕过失败退避。事件写入不得改变生命周期版本或时间戳。这些本地实例不代表多进程部署验收。
+运行 `go test -race -tags development ./internal/state ./internal/server ./internal/sandboxrunner -run 'Test(RunnerCache|CacheRefresh|CacheSibling|CacheSTS|GenerateCacheSTS|StartScriptDefersCacheCredentialsToHook|JobStartedHookValidatesCacheCredentialsBeforeWorkflow|WindowsStartScriptEncodes)'`。夹具验证：不缩短 24 小时 Sandbox 超时的 3600 秒上限、任务结束前刷新、原始只读策略不扩权、并发合并、共享状态的新 Server 实例、STS 过期后刷新、停止／重试／配置变更（包括上游调用期间）撤销，以及请求取消后仍安全持久化的 `cache_sts` 事件。共享刷新不受单个调用方取消影响，等价刷新凭证编码也不能绕过失败退避。事件写入不得改变生命周期版本或时间戳。这些本地实例不代表多进程部署验收。
+
+模拟实际接单 Job 的 in_progress 先于 queued 到达，分别覆盖首次校验和查询原 Job 后仍缺少记录的情况。将 in_progress 通知延迟到 3 秒以后。GitHub 仍显示排队时，启动钩子应重新确认实际接单关系，包括原 Job。原 Job 已被其他 Runner 接走时，等待实际接单记录并向 GitHub 核实。身份不符或尝试已撤销时拒绝签发，续期不进入启动等待循环。本地等待、GitHub 查询和 STS 签发共用 20 秒预算，Linux 和 Windows 钩子的请求超时均为 25 秒。
+
+并行运行同标签 Job，对照 GitHub Job ID 和实际 Runner 名称，至少确认一次同安装、同仓库、同 Run、同重跑批次的交叉接单。验证限定范围的 STS 初次签发和刷新，确认 S3 保存、精确命中及内容一致。回退至 GitHub 缓存不能算通过。跨安装、仓库、Run 或重跑批次的请求必须在签发前拒绝。
 
 在配套 `qiniu/actions-cache` 工作区运行 `npm test -- --runInBand` 和 `npm run build`。SDK 测试通过模拟时钟推进 24 小时，核对每次 S3 请求的 session token，覆盖无效／超大／失败响应，以及每个下载分片重新签名。四个已纳入版本管理的 `dist` 入口都需重新构建。公开指南更新还需运行 `task ui-production-smoke`。
 

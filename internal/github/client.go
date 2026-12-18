@@ -1794,6 +1794,8 @@ type WorkflowRunEvent struct {
 }
 
 type WorkflowJob struct {
+	RunID        int64         `json:"run_id"`
+	RunAttempt   int64         `json:"run_attempt"`
 	StartedAt    string        `json:"started_at"`
 	CompletedAt  string        `json:"completed_at"`
 	ID           int64         `json:"id"`

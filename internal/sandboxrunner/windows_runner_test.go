@@ -61,6 +61,9 @@ func TestWindowsStartScriptEncodesEveryArgument(t *testing.T) {
 	sandboxID := `sandbox'$(calc)`
 	script := windowsStartScript(input, sandboxID)
 
+	if !strings.Contains(script, "-MaximumRedirection 0 -TimeoutSec 25") {
+		t.Fatal("cache bootstrap timeout must exceed the shared server budget")
+	}
 	if strings.Contains(script, "%!") {
 		t.Fatalf("script has formatting artifacts:\n%s", script)
 	}
