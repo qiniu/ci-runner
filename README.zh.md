@@ -156,7 +156,7 @@ database:
 
 用户可在账户或 GitHub installation 的 Preferences 中配置 Cache S3 Bucket、可选 Prefix、AK 和 SK。默认 Prefix 是 `gh-actions-cache`。S3 region 和 endpoint 由用户选择的 Sandbox service region 决定，并由运维人员在 `runnerd.yaml` 的 `sandbox.regions` 中配置。由于 endpoint 可能只在 Sandbox 内网可访问，runnerd 保存时只校验配置格式；Bucket 的可达性和权限由实际工作流在 Sandbox 中验证。AK/SK 会加密保存在 scoped state，不会返回给浏览器或 Runner。
 
-每次启动沙箱时，runnerd 将 GitHub 仓库解析到对应 installation/account scope，校验 Workflow Run 的可信上下文。Job 启动钩子会请求缓存凭据。首次签发和续签前，runnerd 都会向 GitHub 核对原 Job ID、运行状态和 Runner 名称。核验失败时跳过签发，Job 仍可继续。核验通过后，runnerd 通过 `cache.sts_endpoint`（默认 `https://sts-ov.qiniuapi.com`）签发七牛 IAM 联邦凭证。每次 STS 申请最多 3600 秒，与 Sandbox 超时独立。配套 `qiniu/actions-cache` 使用刷新凭据的方式支持 24 小时任务及其 post-job 缓存保存，不缩短 Sandbox 生命周期。Job 启动钩子通过 `GITHUB_ENV` 注入 `RUNS_ON_S3_*` 和 `RUNS_ON_AWS_REGION` 环境变量，使 scoped cache action 可以直接把缓存上传/恢复到用户 bucket，而无需经过 runnerd 转发字节。
+每次启动沙箱时，runnerd 将 GitHub 仓库解析到对应 installation/account scope，校验 Workflow Run 的可信上下文。Job 启动钩子会请求缓存凭据。首次签发和续签前，runnerd 都会向 GitHub 确认实际接单的 Job 正在指定 Runner 上运行。同标签的并行 Job 交叉接单时，只有两个 Job 属于同一 GitHub App 安装、同一仓库、同一次 Workflow Run 且重跑批次一致，才能沿用原有的缓存读写范围。核验失败时跳过签发，Job 仍可继续。核验通过后，runnerd 通过 `cache.sts_endpoint`（默认 `https://sts-ov.qiniuapi.com`）签发七牛 IAM 联邦凭证。每次 STS 申请最多 3600 秒，与 Sandbox 超时独立。配套 `qiniu/actions-cache` 使用刷新凭据的方式支持 24 小时任务及其 post-job 缓存保存，不缩短 Sandbox 生命周期。Job 启动钩子通过 `GITHUB_ENV` 注入 `RUNS_ON_S3_*` 和 `RUNS_ON_AWS_REGION` 环境变量，使 scoped cache action 可以直接把缓存上传/恢复到用户 bucket，而无需经过 runnerd 转发字节。
 
 管理员可在 `/admin/cache_service` 配置一个共享 Bucket，默认停用。Region 和 Endpoint 根据 `/admin/sandbox_service` 保存的区域及 `sandbox.regions` 自动确定。缺少映射或 S3 区域变化时，暂停全局缓存凭据的签发和续期。区域变化后，请核对或更换 Bucket，确认所在区域后保存。可以面向全部 GitHub 账号开放，也可以从已知安装中勾选多个用户和组织。授权按 GitHub 账号 ID 和类型匹配，与 Sandbox 默认配置的名单相互独立。优先使用安装自己的配置，个人安装其次使用个人账户配置。仅在缺少自有配置且 Sandbox 映射到相同 S3 区域时使用全局配置。获得赞助的 Fork 仍按自身安装判断。
 
@@ -188,7 +188,7 @@ cache:
 
 `sandbox.regions` 定义通过 `GET /sandbox/regions` 暴露给前端的公开 Sandbox 区域目录；S3 映射只保留在服务端，因为 endpoint 可能是内网地址。每个条目必须包含 `id`、`label` 和 `sandbox_api_url`。`s3_region` 与 `s3_endpoint` 是可选字段，但必须同时配置；只有同时配置的区域支持 Cache S3。必须至少配置一个 region。为了更好地隔离缓存，建议每个 GitHub installation 使用独立 Bucket。`cache.sts_endpoint` 是七牛 IAM 联邦凭证端点，用于签发短期凭证。
 
-启用缓存的 Sandbox 必须能访问 runnerd 的 HTTPS `POST /cache/credentials`。`cache.credentials_url` 默认使用 `github.oauth.redirect_url` 的站点 origin 加 `/cache/credentials`；该地址不可用时需显式配置。更新后的 Action 通过注入的 `RUNS_ON_S3_CREDENTIALS_URL` 和 `RUNS_ON_S3_CREDENTIALS_TOKEN` 刷新短期凭据。加密刷新凭证绑定原 Job ID、Runner 名称、原始请求、创建尝试、缓存配置和读写范围；停止、重试、修改缓存配置或轮换密钥后拒绝继续刷新。已签发的 STS 凭据仍有效至其自身到期。长期 AK/SK 不进入 Sandbox。初次签发及刷新失败会以 `cache_sts` 阶段写入请求时间线，仅保留安全错误分类和 HTTP 状态，不保存上游原文或密钥。
+启用缓存的 Sandbox 必须能访问 runnerd 的 HTTPS `POST /cache/credentials`。`cache.credentials_url` 默认使用 `github.oauth.redirect_url` 的站点 origin 加 `/cache/credentials`；该地址不可用时需显式配置。更新后的 Action 通过注入的 `RUNS_ON_S3_CREDENTIALS_URL` 和 `RUNS_ON_S3_CREDENTIALS_TOKEN` 刷新短期凭据。加密刷新凭证绑定原 Job ID、Workflow Run ID、重跑批次、Runner 名称、原始请求、创建尝试、缓存配置和读写范围；停止、重试、修改缓存配置或轮换密钥后拒绝继续刷新。已签发的 STS 凭据仍有效至其自身到期。长期 AK/SK 不进入 Sandbox。初次签发及刷新失败会以 `cache_sts` 阶段写入请求时间线，仅保留安全错误分类和 HTTP 状态，不保存上游原文或密钥。
 
 部署顺序：先发布配套 Action，再部署 runnerd；固定旧 Action commit 的工作流需更新引用。启动钩子保留工作流自己的 `AWS_*` 变量。此前通过这些变量读取缓存凭据的脚本需改用缓存专用变量。旧 Action 或只读取静态凭据的脚本不能自动刷新，一小时后可能失效。已有运行中的 Sandbox 不会自动获得刷新凭证，应在上线后重跑受影响任务。反向代理应允许 Sandbox 无浏览器登录访问该端点、透传 Authorization，且不得记录该请求头或缓存响应。刷新不会延长配置的 Sandbox 硬超时。
 

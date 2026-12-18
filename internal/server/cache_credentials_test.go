@@ -41,7 +41,7 @@ func cacheRefreshFixture(t *testing.T) (*Server, string, state.RunnerState) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, st, err := store.CreateRequest(state.RunnerRequest{ID: "refresh", JobID: 700, RunnerName: "e2b-refresh", GitHubInstallationID: 17, RepositoryFullName: "owner/repo"}, nil)
+	_, st, err := store.CreateRequest(state.RunnerRequest{ID: "refresh", JobID: 700, RunnerName: "e2b-refresh", GitHubInstallationID: 17, RepositoryFullName: "owner/repo"}, []byte(`{"workflow_job":{"run_id":42,"run_attempt":1}}`))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -594,5 +594,283 @@ func TestCacheJobEnvironmentScopesAndLineSafety(t *testing.T) {
 	storage.bucket = "bucket\nOTHER=value"
 	if env, err := cacheJobEnvironment(storage, grant, credentials, "endpoint", "cap"); err == nil || env != "" {
 		t.Fatal("accepted multiline environment")
+	}
+}
+
+func crossCacheFixture(t *testing.T, repo string, installation, run, attempt int64, handler http.HandlerFunc) (*Server, string, state.RunnerState) {
+	t.Helper()
+	s, token, st := cacheRefreshFixture(t)
+	_, _, err := s.store.CreateRequest(state.RunnerRequest{ID: "701", JobID: 701, RunnerName: "e2b-701", GitHubInstallationID: installation, RepositoryFullName: repo}, []byte(fmt.Sprintf(`{"workflow_job":{"run_id":%d,"run_attempt":%d}}`, run, attempt)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	api := httptest.NewServer(handler)
+	t.Cleanup(api.Close)
+	s.gh = newTestServerWithoutLoops(t, s.store, api.URL, &fakeSandbox{}, 1).gh
+	st.AssignedJobID = 701
+	if err := s.store.WriteState(st); err != nil {
+		t.Fatal(err)
+	}
+	st, err = s.store.ReadState(st.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return s, token, st
+}
+
+const assignedCacheJob = `{"id":701,"run_id":42,"run_attempt":1,"status":"in_progress","runner_name":"e2b-refresh"}`
+
+func TestCacheSiblingBootstrapAndRefresh(t *testing.T) {
+	for _, late := range []bool{false, true} {
+		t.Run(fmt.Sprintf("delayed_webhook=%t", late), func(t *testing.T) {
+			var calls, lookups atomic.Int32
+			original := make(chan struct{}, 1)
+			s, token, st := crossCacheFixture(t, "owner/repo", 17, 42, 1, func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/repos/owner/repo/actions/jobs/700":
+					original <- struct{}{}
+					fmt.Fprint(w, `{"id":700,"status":"in_progress","runner_name":"e2b-701"}`)
+				case "/repos/owner/repo/actions/jobs/701":
+					lookups.Add(1)
+					fmt.Fprint(w, assignedCacheJob)
+				default:
+					http.NotFound(w, r)
+				}
+			})
+			s.cacheSTS = successfulCacheTransport(t, &calls, nil)
+			if late {
+				pending := st
+				pending.AssignedJobID = 0
+				if err := s.store.WriteState(pending); err != nil {
+					t.Fatal(err)
+				}
+				st, err := s.store.ReadState(pending.ID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				st.AssignedJobID = 701
+				done := make(chan struct{})
+				defer close(done)
+				go func() {
+					select {
+					case <-original:
+						if err := s.store.WriteState(st); err != nil {
+							t.Error(err)
+						}
+					case <-done:
+					}
+				}()
+			}
+			r := httptest.NewRequest(http.MethodPost, cacheCredentialsPath, nil)
+			r.Header.Set("Authorization", "Bearer "+token)
+			r.Header.Set("X-Runnerd-Cache-Bootstrap", "1")
+			w := httptest.NewRecorder()
+			s.ServeHTTP(w, r)
+			if w.Code != 200 || !strings.Contains(w.Body.String(), "RUNS_ON_S3_CREDENTIALS_TOKEN="+token) || strings.Contains(w.Body.String(), "RUNS_ON_S3_CACHE_WRITE_PREFIX=") {
+				t.Fatalf("bootstrap status=%d", w.Code)
+			}
+			if requestCacheCredentials(s, token).Code != 200 || calls.Load() != 1 {
+				t.Fatal("expected shared credentials")
+			}
+			expireCacheRefreshEntry(s)
+			if requestCacheCredentials(s, token).Code != 200 || calls.Load() != 2 || lookups.Load() != 2 {
+				t.Fatal("refresh must verify sibling again")
+			}
+		})
+	}
+}
+
+func TestCacheSiblingIsolation(t *testing.T) {
+	for _, tc := range []struct {
+		name, repo                 string
+		installation, run, attempt int64
+		body                       string
+	}{
+		{"installation", "owner/repo", 18, 42, 1, assignedCacheJob},
+		{"repository", "owner/other", 17, 42, 1, assignedCacheJob},
+		{"run", "owner/repo", 17, 43, 1, assignedCacheJob},
+		{"rerun", "owner/repo", 17, 42, 2, assignedCacheJob},
+		{"missing attempt", "owner/repo", 17, 42, 0, assignedCacheJob},
+		{"github run", "owner/repo", 17, 42, 1, strings.Replace(assignedCacheJob, "42", "43", 1)},
+		{"github attempt", "owner/repo", 17, 42, 1, strings.Replace(assignedCacheJob, `"run_attempt":1`, `"run_attempt":2`, 1)},
+		{"github job", "owner/repo", 17, 42, 1, strings.Replace(assignedCacheJob, "701", "702", 1)},
+		{"github runner", "owner/repo", 17, 42, 1, strings.Replace(assignedCacheJob, "e2b-refresh", "other", 1)},
+		{"completed", "owner/repo", 17, 42, 1, strings.Replace(assignedCacheJob, "in_progress", "completed", 1)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, token, _ := crossCacheFixture(t, tc.repo, tc.installation, tc.run, tc.attempt, func(w http.ResponseWriter, _ *http.Request) { fmt.Fprint(w, tc.body) })
+			var calls atomic.Int32
+			s.cacheSTS = successfulCacheTransport(t, &calls, nil)
+			if w := requestCacheCredentials(s, token); w.Code != 403 || calls.Load() != 0 {
+				t.Fatalf("status=%d issued=%d", w.Code, calls.Load())
+			}
+		})
+	}
+}
+
+func TestCacheSiblingAssignmentChange(t *testing.T) {
+	for _, during := range []bool{false, true} {
+		t.Run(fmt.Sprintf("during_sts=%t", during), func(t *testing.T) {
+			s, token, st := crossCacheFixture(t, "owner/repo", 17, 42, 1, func(w http.ResponseWriter, _ *http.Request) { fmt.Fprint(w, assignedCacheJob) })
+			var calls atomic.Int32
+			change := func() {
+				st.AssignedJobID = 700
+				if err := s.store.WriteState(st); err != nil {
+					t.Error(err)
+				}
+			}
+			if during {
+				s.cacheSTS = successfulCacheTransport(t, &calls, change)
+			} else {
+				s.cacheSTS = successfulCacheTransport(t, &calls, nil)
+				if requestCacheCredentials(s, token).Code != 200 {
+					t.Fatal("expected initial grant")
+				}
+				change()
+			}
+			if w := requestCacheCredentials(s, token); w.Code != 403 || calls.Load() != 1 || strings.Contains(w.Body.String(), "sts-token") {
+				t.Fatal("returned stale credentials")
+			}
+		})
+	}
+}
+
+func TestCacheSiblingLegacyGrantRemainsOriginalOnly(t *testing.T) {
+	s, _, st := crossCacheFixture(t, "owner/repo", 17, 42, 1, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/repos/owner/repo/actions/jobs/701" {
+			fmt.Fprint(w, assignedCacheJob)
+			return
+		}
+		fmt.Fprint(w, `{"id":700,"status":"in_progress","runner_name":"e2b-refresh"}`)
+	})
+	req, err := s.store.ReadRequest(st.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	storage, err := s.cacheStorageForInstallation(t.Context(), 17, st.SandboxAPIURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A pre-upgrade capability omits both run fields even when the database has them.
+	legacy := st
+	legacy.WorkflowRunID, legacy.WorkflowRunAttempt = 0, 0
+	_, token, err := s.issueCacheRefresh(req, legacy, storage, cacheScopeDecision{ReadScopes: []string{"scopes/pr-7"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var calls atomic.Int32
+	s.cacheSTS = successfulCacheTransport(t, &calls, nil)
+	if requestCacheCredentials(s, token).Code != 403 || calls.Load() != 0 {
+		t.Fatal("legacy grant authorized a different job")
+	}
+	st.AssignedJobID = 700
+	if err := s.store.WriteState(st); err != nil {
+		t.Fatal(err)
+	}
+	if requestCacheCredentials(s, token).Code != 200 || calls.Load() != 1 {
+		t.Fatal("legacy grant failed for original job")
+	}
+}
+
+// Model delivery of in_progress before the sibling's queued record is visible.
+type delayedCacheJobStore struct {
+	state.Store
+	hideAssignment             bool
+	requestReads, siblingReads atomic.Int32
+}
+
+func (s *delayedCacheJobStore) ReadState(id string) (state.RunnerState, error) {
+	if id == "701" && s.siblingReads.Add(1) == 1 {
+		return state.RunnerState{}, state.ErrNotFound
+	}
+	st, err := s.Store.ReadState(id)
+	if id == "refresh" && s.requestReads.Add(1) == 1 && s.hideAssignment {
+		st.AssignedJobID = 0
+	}
+	return st, err
+}
+
+func TestCacheSiblingRecordOrdering(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		late, refresh bool
+		installation  int64
+		status        int
+	}{
+		{"missing at bootstrap", false, false, 17, 200},
+		{"missing after original lookup", true, false, 17, 200},
+		{"different installation", false, false, 18, 403},
+		{"refresh never waits", false, true, 17, 403},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var issued, lookups atomic.Int32
+			s, token, _ := crossCacheFixture(t, "owner/repo", tc.installation, 42, 1, func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/repos/owner/repo/actions/jobs/700" {
+					fmt.Fprint(w, `{"id":700,"status":"in_progress","runner_name":"other"}`)
+					return
+				}
+				lookups.Add(1)
+				fmt.Fprint(w, assignedCacheJob)
+			})
+			store := &delayedCacheJobStore{Store: s.store, hideAssignment: tc.late}
+			s.store = store
+			s.cacheSTS = successfulCacheTransport(t, &issued, nil)
+			r := httptest.NewRequest(http.MethodPost, cacheCredentialsPath, nil)
+			r.Header.Set("Authorization", "Bearer "+token)
+			if !tc.refresh {
+				r.Header.Set("X-Runnerd-Cache-Bootstrap", "1")
+			}
+			w := httptest.NewRecorder()
+			s.ServeHTTP(w, r)
+			if w.Code != tc.status {
+				t.Fatalf("status=%d want=%d", w.Code, tc.status)
+			}
+			if tc.status == 403 && (issued.Load() != 0 || lookups.Load() != 0) {
+				t.Fatal("unverified sibling reached provider")
+			}
+			if tc.status == 200 && (issued.Load() != 1 || lookups.Load() != 1) {
+				t.Fatal("expected a single verified issuance")
+			}
+			if tc.refresh && store.siblingReads.Load() != 1 {
+				t.Fatal("refresh retried missing record")
+			}
+		})
+	}
+}
+
+func TestCacheSiblingBootstrapBudget(t *testing.T) {
+	// Use a short budget to exercise both lookups without a 20s wall-clock test.
+	s, token, _ := crossCacheFixture(t, "owner/repo", 17, 42, 1, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/repos/owner/repo/actions/jobs/700" {
+			time.Sleep(100 * time.Millisecond)
+			fmt.Fprint(w, `{"id":700,"status":"in_progress","runner_name":"other"}`)
+			return
+		}
+		fmt.Fprint(w, assignedCacheJob)
+	})
+	s.store = &delayedCacheJobStore{Store: s.store, hideAssignment: true}
+	plaintext, err := decryptSecret(token, s.cacheRefreshKey())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var grant cacheRefreshGrant
+	if err := json.Unmarshal([]byte(plaintext), &grant); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	var calls atomic.Int32
+	transport := successfulCacheTransport(t, &calls, nil).Transport
+	s.cacheSTS = &http.Client{Transport: profileValidationTransportFunc(func(r *http.Request) (*http.Response, error) {
+		if d, ok := r.Context().Deadline(); !ok || d.After(deadline) {
+			t.Error("switching jobs reset the bootstrap budget")
+		}
+		return transport.RoundTrip(r)
+	})}
+	assignment, _, err := s.resolveCacheCredentials(t.Context(), grant, plaintext, deadline)
+	if err != nil || assignment.jobID != 701 {
+		t.Fatalf("expected verified sibling after slow original lookup: %v", err)
+	}
+	if calls.Load() != 1 {
+		t.Fatal("expected one STS call for the verified sibling")
 	}
 }

@@ -318,7 +318,7 @@ if [ -n "%[11]s" ] && [ -n "${GITHUB_ENV:-}" ]; then
   cache_token="$(printf '%%s' '%[11]s' | base64 -d)"
   # Keep the bearer out of argv. Do not follow redirects or use an error body.
   if result="$(printf 'header = "Authorization: Bearer %%s"\n' "$cache_token" |
-      curl -q -fs --config - --max-time 15 -X POST -H 'X-Runnerd-Cache-Bootstrap: 1' -w '\n%%{http_code}' "$cache_url")" &&
+      curl -q -fs --config - --max-time 25 -X POST -H 'X-Runnerd-Cache-Bootstrap: 1' -w '\n%%{http_code}' "$cache_url")" &&
       [ "${result##*$'\n'}" = 200 ]; then
     cache_env="${result%%$'\n'*}"
     # Validate the entire response before emitting any masks or environment.

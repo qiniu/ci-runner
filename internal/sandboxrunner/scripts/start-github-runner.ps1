@@ -281,7 +281,7 @@ if ('%[11]s' -and $env:GITHUB_ENV) {
     $url = Decode-Argument '%[10]s'
     $token = Decode-Argument '%[11]s'
     $headers = @{ Authorization = "Bearer $token"; 'X-Runnerd-Cache-Bootstrap' = '1' }
-    $response = Invoke-WebRequest -UseBasicParsing -Method Post -Uri $url -Headers $headers -MaximumRedirection 0 -TimeoutSec 15 -ErrorAction Stop
+    $response = Invoke-WebRequest -UseBasicParsing -Method Post -Uri $url -Headers $headers -MaximumRedirection 0 -TimeoutSec 25 -ErrorAction Stop
     if ($response.StatusCode -eq 200) {
       # Reject partial payloads, redirects to login pages and legacy JSON.
       $content = [string]$response.Content

@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -22,6 +23,8 @@ const cacheCredentialsPath = "/cache/credentials"
 // The encrypted capability carries no credentials. Its immutable policy is
 // independent of mutable branch/PR metadata, server restarts and watch takeover.
 type cacheRefreshGrant struct {
+	RunID          int64    `json:"run_id,omitempty"`
+	RunAttempt     int64    `json:"run_attempt,omitempty"`
 	JobID          int64    `json:"job_id"`
 	RunnerName     string   `json:"runner_name"`
 	RequestID      string   `json:"request"`
@@ -135,6 +138,7 @@ func (s *Server) issueCacheRefresh(req state.RunnerRequest, st state.RunnerState
 		lifetime = time.Hour
 	}
 	grant := cacheRefreshGrant{
+		RunID: st.WorkflowRunID, RunAttempt: st.WorkflowRunAttempt,
 		JobID: req.JobID, RunnerName: req.RunnerName, RequestID: req.ID, AttemptID: st.ProvisionAttemptID, InstallationID: req.GitHubInstallationID,
 		Repository: req.RepositoryFullName, Configuration: cacheConfigurationFingerprint(storage),
 		BasePrefix: storage.prefix + "/" + req.RepositoryFullName, WriteScope: decision.WriteScope,
@@ -151,9 +155,20 @@ func (s *Server) issueCacheRefresh(req state.RunnerRequest, st state.RunnerState
 	return endpoint, token, nil
 }
 
-var errCacheAttemptStarting = errors.New("cache attempt starting")
+// Both job-start hooks allow 25s, leaving 5s for transport and hook overhead.
+const cacheBootstrapTimeout = 20 * time.Second
 
-func (s *Server) validateCacheGrant(ctx context.Context, grant cacheRefreshGrant) (*cacheS3, error) {
+var (
+	errCacheAttemptStarting = errors.New("cache attempt starting")
+	errCacheSiblingPending  = errors.New("assigned job record pending")
+)
+
+type cacheAssignment struct {
+	jobID   int64
+	storage *cacheS3
+}
+
+func (s *Server) validateCacheGrant(ctx context.Context, grant cacheRefreshGrant, requireSibling bool) (*cacheAssignment, error) {
 	if grant.RequestID == "" || grant.AttemptID == "" || grant.InstallationID <= 0 || time.Now().Unix() >= grant.ExpiresAt {
 		return nil, state.ErrConflict
 	}
@@ -161,7 +176,7 @@ func (s *Server) validateCacheGrant(ctx context.Context, grant cacheRefreshGrant
 	if err != nil {
 		return nil, err
 	}
-	if grant.JobID <= 0 || grant.JobID != st.WorkflowJobID || grant.RunnerName == "" || st.RunnerName != grant.RunnerName || (st.AssignedJobID != 0 && st.AssignedJobID != grant.JobID) {
+	if grant.JobID <= 0 || grant.JobID != st.WorkflowJobID || grant.RunnerName == "" || st.RunnerName != grant.RunnerName {
 		return nil, state.ErrConflict
 	}
 	if st.Status == state.StatusCreating && st.ProvisionAttemptID == grant.AttemptID && !st.ManualStopRequested {
@@ -170,12 +185,38 @@ func (s *Server) validateCacheGrant(ctx context.Context, grant cacheRefreshGrant
 	if st.Status != state.StatusRunning || st.ManualStopRequested || st.ProvisionAttemptID != grant.AttemptID || st.SandboxID == "" || st.ProcessPID == 0 {
 		return nil, state.ErrConflict
 	}
+	if requireSibling {
+		if grant.RunID <= 0 || grant.RunAttempt <= 0 || st.AssignedJobID == grant.JobID {
+			return nil, state.ErrConflict
+		}
+		if st.AssignedJobID == 0 {
+			return nil, errCacheSiblingPending
+		}
+	}
 	req, err := s.store.ReadRequest(grant.RequestID)
 	if err != nil {
 		return nil, err
 	}
 	if req.GitHubInstallationID != grant.InstallationID || req.RepositoryFullName != grant.Repository {
 		return nil, state.ErrConflict
+	}
+	// The webhook only nominates a candidate. Cache scopes belong to the run,
+	// so a different job may use the sealed policy only within that same
+	// installation, repository and run attempt. Older grants lack this proof.
+	jobID := grant.JobID
+	if st.AssignedJobID != 0 && st.AssignedJobID != jobID {
+		jobID = st.AssignedJobID
+		if jobID < 1 || grant.RunID <= 0 || grant.RunAttempt <= 0 || st.WorkflowRunID != grant.RunID || st.WorkflowRunAttempt != grant.RunAttempt {
+			return nil, state.ErrConflict
+		}
+		sibling, err := s.store.ReadState(strconv.FormatInt(jobID, 10))
+		if errors.Is(err, state.ErrNotFound) {
+			return nil, errCacheSiblingPending
+		}
+		if err != nil || sibling.WorkflowJobID != jobID || sibling.GitHubInstallationID != grant.InstallationID ||
+			sibling.RepositoryFullName != grant.Repository || sibling.WorkflowRunID != grant.RunID || sibling.WorkflowRunAttempt != grant.RunAttempt {
+			return nil, state.ErrConflict
+		}
 	}
 	storage, err := s.cacheStorageForInstallation(ctx, grant.InstallationID, req.SandboxAPIURL)
 	if err != nil {
@@ -184,19 +225,24 @@ func (s *Server) validateCacheGrant(ctx context.Context, grant cacheRefreshGrant
 	if cacheConfigurationFingerprint(storage) != grant.Configuration || grant.BasePrefix != storage.prefix+"/"+req.RepositoryFullName {
 		return nil, state.ErrConflict
 	}
-	return storage, nil
+	return &cacheAssignment{jobID: jobID, storage: storage}, nil
+}
+
+func (s *Server) cacheAssignmentCurrent(ctx context.Context, grant cacheRefreshGrant, jobID int64) bool {
+	current, err := s.validateCacheGrant(ctx, grant, false)
+	return err == nil && current.jobID == jobID
 }
 
 var errCacheAssignmentUnavailable = errors.New("GitHub job assignment lookup unavailable")
 
-func (s *Server) issueAssignedCacheCredentials(ctx context.Context, grant cacheRefreshGrant, storage *cacheS3) (CacheSTSCredentials, error) {
+func (s *Server) issueAssignedCacheCredentials(ctx context.Context, grant cacheRefreshGrant, assignment *cacheAssignment) (CacheSTSCredentials, error) {
 	// Registration does not guarantee which job an ephemeral runner picks up.
 	// Never trust the caller or a delayed webhook as evidence of assignment.
 	if s.gh == nil {
 		return CacheSTSCredentials{}, state.ErrConflict
 	}
 	for attempt := 0; ; attempt++ {
-		job, lookupErr := s.gh.GetWorkflowJob(ctx, grant.Repository, grant.JobID)
+		job, lookupErr := s.gh.GetWorkflowJob(ctx, grant.Repository, assignment.jobID)
 		if lookupErr != nil {
 			status, known := github.ErrorStatus(lookupErr)
 			if !known || status >= 500 || status == http.StatusRequestTimeout || status == http.StatusTooManyRequests || github.IsRateLimitError(lookupErr) {
@@ -205,7 +251,7 @@ func (s *Server) issueAssignedCacheCredentials(ctx context.Context, grant cacheR
 			}
 			return CacheSTSCredentials{}, state.ErrConflict
 		}
-		if job.ID != grant.JobID {
+		if job.ID != assignment.jobID || (job.ID != grant.JobID && (job.RunID != grant.RunID || job.RunAttempt != grant.RunAttempt)) {
 			return CacheSTSCredentials{}, state.ErrConflict
 		}
 		if job.Status == "in_progress" && job.RunnerName == grant.RunnerName {
@@ -220,12 +266,13 @@ func (s *Server) issueAssignedCacheCredentials(ctx context.Context, grant cacheR
 		case <-time.After(500 * time.Millisecond):
 		}
 	}
-	if _, err := s.validateCacheGrant(ctx, grant); err != nil {
+	if !s.cacheAssignmentCurrent(ctx, grant, assignment.jobID) {
 		return CacheSTSCredentials{}, state.ErrConflict
 	}
 	// Refresh lifetime is independent of job lifetime, including the final
 	// post-job save. The grant controls issuance, not revocation of STS
 	// credentials already issued.
+	storage := assignment.storage
 	duration := cacheSTSDurationSeconds(s.cfg.SandboxTimeout)
 	return generateCacheSTS(ctx, cacheSTSCredentialConfig{
 		Bucket: storage.bucket, AccessKeyID: storage.accessKeyID, SecretAccessKey: storage.secretKey,
@@ -250,52 +297,12 @@ func (s *Server) handleCacheCredentials(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	bootstrap := r.Header.Get("X-Runnerd-Cache-Bootstrap") == "1"
-	storage, err := s.validateCacheGrant(r.Context(), grant)
-	// A fast hook can reach runnerd just before the running transition commits.
-	for i := 0; bootstrap && errors.Is(err, errCacheAttemptStarting) && i < 8; i++ {
-		select {
-		case <-r.Context().Done():
-			return
-		case <-time.After(250 * time.Millisecond):
-		}
-		storage, err = s.validateCacheGrant(r.Context(), grant)
+	var deadline time.Time
+	if bootstrap {
+		deadline = time.Now().Add(cacheBootstrapTimeout)
 	}
-	if err != nil {
-		writeError(w, http.StatusForbidden, "cache capability is no longer available")
-		return
-	}
-	// Key the authenticated payload, not its presentation: decryptSecret accepts
-	// equivalent encodings, which must not bypass coalescing or failure backoff.
-	key := sha256.Sum256([]byte(plaintext))
-	result, err, _ := s.cacheCredentials.group.Do(fmt.Sprintf("%x", key), func() (any, error) {
-		if entry, ok := s.cacheCredentials.get(key, time.Now()); ok {
-			return entry.credentials, entry.err
-		}
-		// A disconnected caller must not cancel another caller's shared refresh.
-		// Provider work remains bounded even if every caller disconnects.
-		ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 10*time.Second)
-		defer cancel()
-		credentials, err := s.issueAssignedCacheCredentials(ctx, grant, storage)
-		if errors.Is(err, state.ErrConflict) {
-			return nil, err
-		}
-		entry := cachedCacheCredentials{credentials: credentials, err: err, retryAt: cacheCredentialsRetryAt(credentials.Expiration), retainUntil: time.Unix(grant.ExpiresAt, 0)}
-		if err != nil {
-			entry.retryAt = time.Now().Add(30 * time.Second)
-			// Recheck before retaining evidence from an external call.
-			if _, currentErr := s.validateCacheGrant(ctx, grant); currentErr == nil {
-				phase := "refresh"
-				if bootstrap {
-					phase = "initial_credentials"
-				}
-				s.recordCacheFailure(ctx, grant.RequestID, grant.AttemptID, phase, err)
-			}
-		}
-		s.cacheCredentials.put(key, entry)
-		return credentials, err
-	})
-	// Never return a credential after an intervening stop, retry or config edit.
-	if _, currentErr := s.validateCacheGrant(r.Context(), grant); currentErr != nil || errors.Is(err, state.ErrConflict) {
+	assignment, credentials, err := s.resolveCacheCredentials(r.Context(), grant, plaintext, deadline)
+	if errors.Is(err, state.ErrConflict) {
 		writeError(w, http.StatusForbidden, "cache capability is no longer available")
 		return
 	}
@@ -304,10 +311,9 @@ func (s *Server) handleCacheCredentials(w http.ResponseWriter, r *http.Request) 
 		writeError(w, http.StatusServiceUnavailable, cacheFailureReason(err))
 		return
 	}
-	credentials := result.(CacheSTSCredentials)
 	if bootstrap {
 		endpoint, err := s.cacheCredentialsURL()
-		body, encodeErr := cacheJobEnvironment(storage, grant, credentials, endpoint, token)
+		body, encodeErr := cacheJobEnvironment(assignment.storage, grant, credentials, endpoint, token)
 		if err != nil || encodeErr != nil {
 			writeError(w, http.StatusServiceUnavailable, "cache environment unavailable")
 			return
@@ -317,6 +323,108 @@ func (s *Server) handleCacheCredentials(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	writeJSON(w, http.StatusOK, credentials)
+}
+
+func (s *Server) resolveCacheCredentials(ctx context.Context, grant cacheRefreshGrant, plaintext string, deadline time.Time) (*cacheAssignment, CacheSTSCredentials, error) {
+	bootstrap := !deadline.IsZero()
+	if bootstrap {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithDeadline(ctx, deadline)
+		defer cancel()
+	}
+	var assignment *cacheAssignment
+	var err error
+	for requireSibling := false; ; requireSibling = true {
+		if bootstrap {
+			assignment, err = s.waitForCacheAssignment(ctx, grant, requireSibling)
+		} else {
+			assignment, err = s.validateCacheGrant(ctx, grant, false)
+		}
+		if err != nil {
+			return nil, CacheSTSCredentials{}, state.ErrConflict
+		}
+		result, err := s.cachedAssignmentCredentials(ctx, grant, assignment, plaintext, deadline)
+		if bootstrap && !requireSibling && errors.Is(err, state.ErrConflict) && assignment.jobID == grant.JobID {
+			continue
+		}
+		// Never return credentials after an intervening reassignment, stop, retry or config edit.
+		if errors.Is(err, state.ErrConflict) || !s.cacheAssignmentCurrent(ctx, grant, assignment.jobID) {
+			return nil, CacheSTSCredentials{}, state.ErrConflict
+		}
+		if err != nil {
+			return nil, CacheSTSCredentials{}, err
+		}
+		return assignment, result.(CacheSTSCredentials), nil
+	}
+}
+
+// A fast hook can precede the running transition, the in_progress event,
+// or the assigned job's queued record. Only bootstrap waits for missing evidence.
+func (s *Server) waitForCacheAssignment(ctx context.Context, grant cacheRefreshGrant, requireSibling bool) (*cacheAssignment, error) {
+	for i := 0; ; i++ {
+		assignment, err := s.validateCacheGrant(ctx, grant, requireSibling)
+		starting := i < 8 && errors.Is(err, errCacheAttemptStarting)
+		pending := i < 12 && errors.Is(err, errCacheSiblingPending)
+		if !starting && !pending {
+			return assignment, err
+		}
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(250 * time.Millisecond):
+		}
+	}
+}
+
+func (s *Server) cachedAssignmentCredentials(ctx context.Context, grant cacheRefreshGrant, assignment *cacheAssignment, plaintext string, bootstrapDeadline time.Time) (any, error) {
+	if !bootstrapDeadline.IsZero() && ctx.Err() != nil {
+		return nil, errCacheAssignmentUnavailable
+	}
+	// Key the authenticated payload, not its presentation: decryptSecret accepts
+	// equivalent encodings, which must not bypass coalescing or failure backoff.
+	key := sha256.Sum256([]byte(strconv.FormatInt(assignment.jobID, 10) + ":" + plaintext))
+	result := s.cacheCredentials.group.DoChan(fmt.Sprintf("%x", key), func() (any, error) {
+		if entry, ok := s.cacheCredentials.get(key, time.Now()); ok {
+			return entry.credentials, entry.err
+		}
+		// A disconnected caller must not cancel another caller's shared refresh.
+		// Provider work remains bounded even if every caller disconnects.
+		deadline := time.Now().Add(10 * time.Second)
+		if !bootstrapDeadline.IsZero() {
+			deadline = minTime(deadline, bootstrapDeadline)
+		}
+		ctx, cancel := context.WithDeadline(context.WithoutCancel(ctx), deadline)
+		defer cancel()
+		credentials, err := s.issueAssignedCacheCredentials(ctx, grant, assignment)
+		if errors.Is(err, state.ErrConflict) {
+			return nil, err
+		}
+		entry := cachedCacheCredentials{credentials: credentials, err: err, retryAt: cacheCredentialsRetryAt(credentials.Expiration), retainUntil: time.Unix(grant.ExpiresAt, 0)}
+		if err != nil {
+			entry.retryAt = time.Now().Add(30 * time.Second)
+			// Recheck before retaining evidence from an external call.
+			if s.cacheAssignmentCurrent(ctx, grant, assignment.jobID) {
+				phase := "refresh"
+				if !bootstrapDeadline.IsZero() {
+					phase = "initial_credentials"
+				}
+				s.recordCacheFailure(ctx, grant.RequestID, grant.AttemptID, phase, err)
+			}
+		}
+		s.cacheCredentials.put(key, entry)
+		return credentials, err
+	})
+	if bootstrapDeadline.IsZero() {
+		v := <-result
+		return v.Val, v.Err
+	}
+	// Joining work started by another request must also respect this hook's budget.
+	select {
+	case <-ctx.Done():
+		return nil, errCacheAssignmentUnavailable
+	case v := <-result:
+		return v.Val, v.Err
+	}
 }
 
 // Only fixed names and single-line values may enter the Runner's GITHUB_ENV file.

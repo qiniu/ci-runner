@@ -130,7 +130,7 @@ cache:
 
 每个 region 必须包含 `id`、`label` 和 `sandbox_api_url`。`s3_region` 与 `s3_endpoint` 必须成对出现；只有两者都配置的区域才支持 Cache S3。Endpoint 可能只在 Sandbox 内网可达，所以 runnerd 保存用户配置时只校验格式，不从控制面探测 Bucket。
 
-runnerd 在沙箱启动时校验 Workflow Run 上下文。首次签发和续签前，runnerd 向 GitHub 确认原 Job 正在指定 Runner 上运行。核验通过后，Job 启动钩子才会注入限定范围的 `RUNS_ON_S3_*` 凭据。每次 STS 有效期最多一小时，配套更新后的 `qiniu/actions-cache` 会自动刷新，支持长任务及 post-job 缓存保存；需要时仍可保留 24 小时 Sandbox 超时。请先发布配套 Action 再部署 runnerd，固定旧 Action commit 的工作流需更新引用。启动钩子保留工作流自己的 `AWS_*` 变量。请使用 `RUNS_ON_S3_*` 读取缓存凭据。自定义脚本中的静态凭据不会自动刷新。
+runnerd 在沙箱启动时校验 Workflow Run 上下文。首次签发和续签前，runnerd 都会向 GitHub 确认实际接单的 Job 正在指定 Runner 上运行。同标签的并行 Job 交叉接单时，只有两个 Job 属于同一 GitHub App 安装、同一仓库、同一次 Workflow Run 且重跑批次一致，才能沿用原有的缓存读写范围。核验通过后，Job 启动钩子才会注入限定范围的 `RUNS_ON_S3_*` 凭据。每次 STS 有效期最多一小时，配套更新后的 `qiniu/actions-cache` 会自动刷新，支持长任务及 post-job 缓存保存；需要时仍可保留 24 小时 Sandbox 超时。请先发布配套 Action 再部署 runnerd，固定旧 Action commit 的工作流需更新引用。启动钩子保留工作流自己的 `AWS_*` 变量。请使用 `RUNS_ON_S3_*` 读取缓存凭据。自定义脚本中的静态凭据不会自动刷新。
 
 Sandbox 必须能访问 runnerd 站点的 HTTPS `/cache/credentials` 端点。运维可通过 `cache.credentials_url` 覆盖地址，默认使用 OAuth 回调地址的站点 origin。工作流无需配置额外 secret。停止或重试任务、修改缓存配置后，将拒绝继续刷新。STS 失败可在 Runner 日志时间线的 `cache_sts` 阶段查看。
 
